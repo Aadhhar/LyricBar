@@ -42,18 +42,40 @@ final class MarqueeEngine {
         let size: CGSize
     }
 
+    private struct LayoutConfiguration: Equatable {
+
+        let fontSize: CGFloat
+
+        let wordScale: CGFloat
+
+        let lineSpacing: CGFloat
+
+        let wordSpacing: CGFloat
+    }
+
     // MARK: - Appearance
 
-    let font = NSFont.systemFont(
+    private(set) var font = NSFont.systemFont(
         ofSize: 16,
         weight: .medium
     )
 
-    let spacing: CGFloat = 65
-    let wordSpacing: CGFloat = 4
-    let wordScale: CGFloat = 1.2
+    private(set) var spacing: CGFloat = 65
+
+    private(set) var wordSpacing: CGFloat = 4
+
+    private(set) var wordScale: CGFloat = 1.2
 
     private let bitmapScale: CGFloat = 3
+
+    private var availableHeight: CGFloat = 38
+
+    private var configuration = LayoutConfiguration(
+        fontSize: 16,
+        wordScale: 1.2,
+        lineSpacing: 65,
+        wordSpacing: 4
+    )
 
     // MARK: - State
 
@@ -65,18 +87,172 @@ final class MarqueeEngine {
 
     private var bitmapCache: [String: TextBitmap] = [:]
 
+    private var layoutInvalidated = true
+
+    // MARK: - Typography Fitting
+
+    static func fittedFontSize(
+        requestedSize: CGFloat,
+        wordScale: CGFloat,
+        availableHeight: CGFloat
+    ) -> CGFloat {
+
+        let usableHeight = max(
+            1,
+            availableHeight - 4
+        )
+
+        let scale = max(1, wordScale)
+
+        func fits(_ size: CGFloat) -> Bool {
+
+            let font = NSFont.systemFont(
+                ofSize: size,
+                weight: .medium
+            )
+
+            let measuredHeight = (
+                "AgjyÉ" as NSString
+            ).size(
+                withAttributes: [.font: font]
+            ).height
+
+            let metricHeight =
+                font.ascender -
+                font.descender +
+                font.leading
+
+            let height = max(
+                measuredHeight,
+                metricHeight
+            )
+
+            return height * scale <= usableHeight
+        }
+
+        if fits(requestedSize) {
+
+            return requestedSize
+        }
+
+        // Find the largest font size that fits.
+
+        var low: CGFloat = 1
+
+        var high = requestedSize
+
+        for _ in 0..<16 {
+
+            let middle = (low + high) / 2
+
+            if fits(middle) {
+
+                low = middle
+
+            } else {
+
+                high = middle
+            }
+        }
+
+        // Round down to a tenth of a point.
+
+        return max(
+            1,
+            floor(low * 10) / 10
+        )
+    }
+
+    func setAvailableHeight(
+        _ height: CGFloat
+    ) {
+
+        availableHeight = max(1, height)
+    }
+
+    // MARK: - Preferences
+
+    func applyPreferences(
+        _ preferences: PreferencesManager
+    ) {
+
+        let effectiveFontSize = Self.fittedFontSize(
+
+            requestedSize:
+                CGFloat(preferences.fontSize),
+
+            wordScale:
+                CGFloat(preferences.wordScale),
+
+            availableHeight:
+                availableHeight
+        )
+
+        let newConfiguration = LayoutConfiguration(
+
+            fontSize: effectiveFontSize,
+
+            wordScale:
+                CGFloat(preferences.wordScale),
+
+            lineSpacing:
+                CGFloat(preferences.lineSpacing),
+
+            wordSpacing:
+                CGFloat(preferences.wordSpacing)
+        )
+
+        guard configuration != newConfiguration else {
+
+            return
+        }
+
+        // Regenerate bitmaps only when the
+        // effective font size changes.
+
+        if configuration.fontSize !=
+            newConfiguration.fontSize {
+
+            font = NSFont.systemFont(
+
+                ofSize: newConfiguration.fontSize,
+
+                weight: .medium
+            )
+
+            bitmapCache.removeAll()
+        }
+
+        spacing = newConfiguration.lineSpacing
+
+        wordSpacing = newConfiguration.wordSpacing
+
+        wordScale = newConfiguration.wordScale
+
+        configuration = newConfiguration
+
+        layoutInvalidated = true
+    }
+
     // MARK: - Layout
 
     func update(lines: [LyricsLine]) {
 
-        guard lines != previousLines else {
+        let lyricsChanged = lines != previousLines
+
+        guard lyricsChanged || layoutInvalidated else {
+
             return
+        }
+
+        if lyricsChanged {
+
+            bitmapCache.removeAll()
         }
 
         previousLines = lines
 
         segments.removeAll()
-        bitmapCache.removeAll()
 
         var x: CGFloat = 0
 
@@ -159,6 +335,8 @@ final class MarqueeEngine {
             x += lineWidth + spacing
         }
 
+        layoutInvalidated = false
+
         revision += 1
     }
 
@@ -169,6 +347,7 @@ final class MarqueeEngine {
     ) -> TextBitmap {
 
         if let cached = bitmapCache[text] {
+
             return cached
         }
 
@@ -196,14 +375,22 @@ final class MarqueeEngine {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
 
         guard let context = CGContext(
+
             data: nil,
+
             width: width,
+
             height: height,
+
             bitsPerComponent: 8,
+
             bytesPerRow: 0,
+
             space: colorSpace,
+
             bitmapInfo:
                 CGImageAlphaInfo.premultipliedLast.rawValue
+
         ) else {
 
             return TextBitmap(
@@ -218,6 +405,7 @@ final class MarqueeEngine {
         )
 
         context.setAllowsAntialiasing(true)
+
         context.setShouldAntialias(true)
 
         NSGraphicsContext.saveGraphicsState()
@@ -235,7 +423,9 @@ final class MarqueeEngine {
         NSGraphicsContext.restoreGraphicsState()
 
         let bitmap = TextBitmap(
+
             image: context.makeImage(),
+
             size: measuredSize
         )
 
@@ -251,6 +441,7 @@ final class MarqueeEngine {
     ) -> Int? {
 
         var low = 0
+
         var high = segments.count
 
         while low < high {
@@ -275,22 +466,25 @@ final class MarqueeEngine {
     func scrollPosition(
         at position: TimeInterval,
         trackDuration: TimeInterval,
-        screenWidth: CGFloat
+        screenWidth: CGFloat,
+        anchorPosition: CGFloat
     ) -> CGFloat {
 
         guard let first = segments.first else {
+
             return 0
         }
 
         guard let index = activeIndex(
             at: position
         ) else {
+
             return first.center
         }
 
         let current = segments[index]
 
-        // MARK: Final Lyric Exit
+        // Final lyric exit.
 
         guard index + 1 < segments.count else {
 
@@ -309,12 +503,8 @@ final class MarqueeEngine {
                 1
             )
 
-            // Match the renderer's 85% screen anchor.
-
-            let anchor = screenWidth * 0.85
-
-            // Move the rightmost edge of the final
-            // lyric beyond the left screen boundary.
+            let anchor =
+                screenWidth * anchorPosition
 
             let exitPosition =
                 current.x +
@@ -327,7 +517,7 @@ final class MarqueeEngine {
                 (exitPosition - current.center)
         }
 
-        // MARK: Normal Lyric Scrolling
+        // Normal lyric scrolling.
 
         let next = segments[index + 1]
 
@@ -336,6 +526,7 @@ final class MarqueeEngine {
             current.line.timestamp
 
         guard interval > 0 else {
+
             return next.center
         }
 

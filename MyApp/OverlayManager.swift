@@ -16,6 +16,9 @@ final class OverlayManager {
 
     private let lyricsManager: LyricsManager
 
+    private let preferences =
+        PreferencesManager.shared
+
     private var subscriptions = Set<AnyCancellable>()
 
     private var cursorAllowsVisibility = true
@@ -30,8 +33,21 @@ final class OverlayManager {
 
     private var renderTimer: Timer?
 
-    private let frameInterval: TimeInterval =
-        1.0 / 60.0
+    private var currentFrameRate: Int?
+
+    private var configuredFrameRate: Int {
+
+        let rate = preferences.frameRate
+
+        return [24, 30, 60].contains(rate)
+            ? rate
+            : 60
+    }
+
+    private var frameInterval: TimeInterval {
+
+        1.0 / Double(configuredFrameRate)
+    }
 
     // MARK: - Initialisation
 
@@ -50,6 +66,7 @@ final class OverlayManager {
     func setEnabled(_ enabled: Bool) {
 
         guard isEnabled != enabled else {
+
             return
         }
 
@@ -58,14 +75,148 @@ final class OverlayManager {
         updateVisibility()
     }
 
+    // MARK: - Preferences
+
+    private func observePreferences() {
+
+        engine.applyPreferences(preferences)
+
+        // Layout preferences.
+
+        let layoutChanges = Publishers.MergeMany([
+
+            preferences.$fontSize
+                .removeDuplicates()
+                .map { _ in () }
+                .eraseToAnyPublisher(),
+
+            preferences.$wordScale
+                .removeDuplicates()
+                .map { _ in () }
+                .eraseToAnyPublisher(),
+
+            preferences.$lineSpacing
+                .removeDuplicates()
+                .map { _ in () }
+                .eraseToAnyPublisher(),
+
+            preferences.$wordSpacing
+                .removeDuplicates()
+                .map { _ in () }
+                .eraseToAnyPublisher()
+        ])
+
+        layoutChanges
+
+            .debounce(
+                for: .milliseconds(150),
+                scheduler: RunLoop.main
+            )
+
+            .sink { [weak self] _ in
+
+                guard let self else {
+
+                    return
+                }
+
+                self.engine.applyPreferences(
+                    self.preferences
+                )
+
+                self.renderFrame()
+            }
+
+            .store(in: &subscriptions)
+
+        // Visual preferences.
+
+        let visualChanges = Publishers.MergeMany([
+
+            preferences.$activeOpacity
+                .removeDuplicates()
+                .map { _ in () }
+                .eraseToAnyPublisher(),
+
+            preferences.$inactiveOpacity
+                .removeDuplicates()
+                .map { _ in () }
+                .eraseToAnyPublisher(),
+
+            preferences.$upcomingWordOpacity
+                .removeDuplicates()
+                .map { _ in () }
+                .eraseToAnyPublisher(),
+
+            preferences.$anchorPosition
+                .removeDuplicates()
+                .map { _ in () }
+                .eraseToAnyPublisher()
+        ])
+
+        visualChanges
+
+            .receive(on: RunLoop.main)
+
+            .sink { [weak self] _ in
+
+                self?.updateVisibility()
+                self?.renderFrame()
+            }
+
+            .store(in: &subscriptions)
+
+        // Hover behaviour.
+
+        preferences.$hideOnHover
+
+            .removeDuplicates()
+
+            .receive(on: RunLoop.main)
+
+            .sink { [weak self] _ in
+
+                self?.updateVisibility()
+            }
+
+            .store(in: &subscriptions)
+
+        // Rendering frequency.
+
+        preferences.$frameRate
+
+            .removeDuplicates()
+
+            .receive(on: RunLoop.main)
+
+            .sink { [weak self] _ in
+
+                self?.updateRendering()
+            }
+
+            .store(in: &subscriptions)
+    }
+
+    // MARK: - Overlay Availability
+
+    private var lyricsAvailable: Bool {
+
+        playbackManager.playback != nil &&
+        !lyricsManager.lines.isEmpty &&
+        !preferences.lyricsFullyTransparent
+    }
+
     // MARK: - Cursor Monitoring
 
     private func updateCursorMonitoring() {
 
         let shouldMonitor =
+
             isEnabled &&
-            playbackManager.playback != nil &&
-            !lyricsManager.lines.isEmpty
+
+            preferences.hideOnHover &&
+
+            lyricsAvailable
 
         if shouldMonitor {
 
@@ -94,14 +245,9 @@ final class OverlayManager {
             return
         }
 
-        // Update shared lyric geometry once.
-
         engine.update(
             lines: lyricsManager.lines
         )
-
-        // Calculate one playback timestamp
-        // for both overlay windows.
 
         let position = max(
             0,
@@ -109,26 +255,25 @@ final class OverlayManager {
             lyricsManager.trackOffset
         )
 
-        // Apply the timing offset to the track
-        // endpoint as well.
-
         let adjustedDuration = max(
             0,
             song.duration +
             lyricsManager.trackOffset
         )
 
-        // Calculate the scrolling position,
-        // including the final lyric exit.
+        let anchorPosition =
+            CGFloat(preferences.anchorPosition)
 
         let scrollPosition = engine.scrollPosition(
-            at: position,
-            trackDuration: adjustedDuration,
-            screenWidth: screenWidth
-        )
 
-        // Both overlays update in a single
-        // Core Animation transaction.
+            at: position,
+
+            trackDuration: adjustedDuration,
+
+            screenWidth: screenWidth,
+
+            anchorPosition: anchorPosition
+        )
 
         CATransaction.begin()
 
@@ -143,14 +288,21 @@ final class OverlayManager {
 
             guard let view =
                 window.contentView as? MarqueeView
+
             else {
 
                 continue
             }
 
             view.renderFrame(
+
                 position: position,
-                scrollPosition: scrollPosition
+
+                scrollPosition: scrollPosition,
+
+                trackDuration: adjustedDuration,
+
+                anchorPosition: anchorPosition
             )
         }
     }
@@ -159,19 +311,25 @@ final class OverlayManager {
 
     private func startRendering() {
 
-        guard renderTimer == nil else {
+        let frameRate = configuredFrameRate
+
+        if renderTimer != nil,
+
+           currentFrameRate == frameRate {
 
             return
         }
 
-        // Render immediately instead of waiting
-        // for the first scheduled timer callback.
+        stopRendering()
 
         renderFrame()
 
         let timer = Timer(
+
             timeInterval: frameInterval,
+
             repeats: true
+
         ) { [weak self] timer in
 
             MainActor.assumeIsolated {
@@ -188,11 +346,15 @@ final class OverlayManager {
         }
 
         RunLoop.main.add(
+
             timer,
+
             forMode: .common
         )
 
         renderTimer = timer
+
+        currentFrameRate = frameRate
     }
 
     private func stopRendering() {
@@ -200,12 +362,16 @@ final class OverlayManager {
         renderTimer?.invalidate()
 
         renderTimer = nil
+
+        currentFrameRate = nil
     }
 
     private func updateRendering() {
 
         let shouldAnimate =
+
             overlaysVisible &&
+
             playbackManager.playback?.state == .playing
 
         if shouldAnimate {
@@ -215,9 +381,6 @@ final class OverlayManager {
         } else {
 
             stopRendering()
-
-            // When paused, update the frame only
-            // in response to playback or offset changes.
 
             if overlaysVisible {
 
@@ -248,14 +411,23 @@ final class OverlayManager {
             return
         }
 
-        // Cache the screen width so it does not
-        // need to be retrieved every frame.
-
         screenWidth = screen.frame.width
+
+        // Fit typography to the smaller
+        // of the two overlay heights.
+
+        engine.setAvailableHeight(
+
+            min(
+                leftArea.height,
+                rightArea.height
+            )
+        )
 
         for area in [leftArea, rightArea] {
 
             createOverlay(
+
                 frame: area,
 
                 horizontalOffset:
@@ -265,17 +437,26 @@ final class OverlayManager {
             )
         }
 
-        // Cursor visibility changes.
-
         cursorMonitor.onVisibilityChanged = {
             [weak self] visible in
 
-            self?.cursorAllowsVisibility = visible
+            guard let self else {
 
-            self?.updateVisibility()
+                return
+            }
+
+            self.cursorAllowsVisibility =
+
+                self.preferences.hideOnHover
+
+                ? visible
+
+                : true
+
+            self.updateVisibility()
         }
 
-        // Playback updates.
+        observePreferences()
 
         playbackManager.$playback
 
@@ -288,8 +469,6 @@ final class OverlayManager {
 
             .store(in: &subscriptions)
 
-        // Lyrics updates.
-
         lyricsManager.$lines
 
             .receive(on: RunLoop.main)
@@ -300,8 +479,6 @@ final class OverlayManager {
             }
 
             .store(in: &subscriptions)
-
-        // Timing offset updates.
 
         lyricsManager.$trackOffset
 
@@ -398,42 +575,64 @@ final class OverlayManager {
         updateCursorMonitoring()
 
         let shouldShow =
+
             isEnabled &&
-            cursorAllowsVisibility &&
-            playbackManager.playback != nil &&
-            !lyricsManager.lines.isEmpty
+
+            (
+                !preferences.hideOnHover ||
+
+                cursorAllowsVisibility
+            ) &&
+
+            lyricsAvailable
 
         if shouldShow != overlaysVisible {
 
             overlaysVisible = shouldShow
-
-            // Prepare the correct current frame
-            // before fading the overlays in.
 
             if shouldShow {
 
                 renderFrame()
             }
 
-            NSAnimationContext.runAnimationGroup {
-
-                context in
-
-                context.duration = 0.15
-
-                context.timingFunction =
-                    CAMediaTimingFunction(
-                        name: .easeInEaseOut
-                    )
-
-                for window in windows {
-
-                    window.animator().alphaValue =
-                        shouldShow ? 1 : 0
-                }
-            }
+            animateVisibility(
+                visible: shouldShow
+            )
         }
 
         updateRendering()
     }
+
+    // MARK: - Visibility Animation
+
+    private func animateVisibility(
+        visible: Bool
+    ) {
+
+        let targetAlpha: CGFloat =
+            visible ? 1 : 0
+
+        let duration = min(
+            max(preferences.fadeDuration, 0),
+            0.5
+        )
+
+        NSAnimationContext.runAnimationGroup {
+
+            context in
+
+            context.duration = duration
+
+            context.timingFunction =
+                CAMediaTimingFunction(
+                    name: .easeInEaseOut
+                )
+
+            for window in windows {
+
+                window.animator().alphaValue =
+                    targetAlpha
+                }
+            }
+        }
 }
