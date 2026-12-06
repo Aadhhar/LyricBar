@@ -24,6 +24,8 @@ final class OverlayManager {
 
     private var isEnabled = true
 
+    private var screenWidth: CGFloat = 0
+
     // MARK: - Shared Rendering Clock
 
     private var renderTimer: Timer?
@@ -107,10 +109,22 @@ final class OverlayManager {
             lyricsManager.trackOffset
         )
 
-        // Calculate one scrolling position.
+        // Apply the timing offset to the track
+        // endpoint as well.
+
+        let adjustedDuration = max(
+            0,
+            song.duration +
+            lyricsManager.trackOffset
+        )
+
+        // Calculate the scrolling position,
+        // including the final lyric exit.
 
         let scrollPosition = engine.scrollPosition(
-            at: position
+            at: position,
+            trackDuration: adjustedDuration,
+            screenWidth: screenWidth
         )
 
         // Both overlays update in a single
@@ -234,6 +248,11 @@ final class OverlayManager {
             return
         }
 
+        // Cache the screen width so it does not
+        // need to be retrieved every frame.
+
+        screenWidth = screen.frame.width
+
         for area in [leftArea, rightArea] {
 
             createOverlay(
@@ -242,7 +261,7 @@ final class OverlayManager {
                 horizontalOffset:
                     area.minX - screen.frame.minX,
 
-                screenWidth: screen.frame.width
+                screenWidth: screenWidth
             )
         }
 
