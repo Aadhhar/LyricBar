@@ -53,9 +53,6 @@ final class MarqueeEngine {
     let wordSpacing: CGFloat = 4
     let wordScale: CGFloat = 1.2
 
-    // Render above Retina resolution so that
-    // enlarged words remain sharp.
-
     private let bitmapScale: CGFloat = 3
 
     // MARK: - State
@@ -79,7 +76,6 @@ final class MarqueeEngine {
         previousLines = lines
 
         segments.removeAll()
-
         bitmapCache.removeAll()
 
         var x: CGFloat = 0
@@ -274,8 +270,12 @@ final class MarqueeEngine {
         return low > 0 ? low - 1 : nil
     }
 
+    // MARK: - Scroll Position
+
     func scrollPosition(
-        at position: TimeInterval
+        at position: TimeInterval,
+        trackDuration: TimeInterval,
+        screenWidth: CGFloat
     ) -> CGFloat {
 
         guard let first = segments.first else {
@@ -290,9 +290,44 @@ final class MarqueeEngine {
 
         let current = segments[index]
 
+        // MARK: Final Lyric Exit
+
         guard index + 1 < segments.count else {
-            return current.center
+
+            let interval = max(
+                0.001,
+                trackDuration -
+                current.line.timestamp
+            )
+
+            let progress = min(
+                max(
+                    (position - current.line.timestamp)
+                    / interval,
+                    0
+                ),
+                1
+            )
+
+            // Match the renderer's 85% screen anchor.
+
+            let anchor = screenWidth * 0.85
+
+            // Move the rightmost edge of the final
+            // lyric beyond the left screen boundary.
+
+            let exitPosition =
+                current.x +
+                current.width +
+                anchor +
+                spacing
+
+            return current.center +
+                CGFloat(progress) *
+                (exitPosition - current.center)
         }
+
+        // MARK: Normal Lyric Scrolling
 
         let next = segments[index + 1]
 
