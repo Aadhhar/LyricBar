@@ -46,7 +46,10 @@ final class SingleInstanceLock {
 
         } catch {
 
-            print("Could not create lock directory:", error)
+            print(
+                "Could not create lock directory:",
+                error
+            )
 
             return false
         }
@@ -128,22 +131,18 @@ final class DebuggerWindowController:
     private func createWindow() -> NSWindow {
 
         let window = NSWindow(
-
             contentRect: NSRect(
                 x: 0,
                 y: 0,
                 width: 500,
                 height: 620
             ),
-
             styleMask: [
                 .titled,
                 .closable,
                 .miniaturizable
             ],
-
             backing: .buffered,
-
             defer: false
         )
 
@@ -266,6 +265,9 @@ final class AppDelegate:
 
     let lyricsManager = LyricsManager()
 
+    private let preferences =
+        PreferencesManager.shared
+
     private let instanceLock = SingleInstanceLock()
 
     private var overlayManager: OverlayManager?
@@ -273,6 +275,9 @@ final class AppDelegate:
     private var statusBarController: StatusBarController?
 
     private var debuggerController: DebuggerWindowController?
+
+    private var preferencesController:
+        PreferencesWindowController?
 
     private var subscriptions = Set<AnyCancellable>()
 
@@ -291,8 +296,7 @@ final class AppDelegate:
 
         NSApp.setActivationPolicy(.accessory)
 
-        // Prevent duplicate instances before
-        // starting any background services.
+        // Prevent duplicate instances.
 
         guard instanceLock.acquire() else {
 
@@ -305,7 +309,7 @@ final class AppDelegate:
 
         ownsInstanceLock = true
 
-        // Shared overlay
+        // Create shared overlay.
 
         let overlay = OverlayManager(
             playbackManager: playbackManager,
@@ -314,7 +318,14 @@ final class AppDelegate:
 
         overlayManager = overlay
 
-        // Playback-to-lyrics connection
+        // Apply persisted visibility preference
+        // before creating overlay windows.
+
+        overlay.setEnabled(
+            preferences.lyricsEnabled
+        )
+
+        // Playback-to-lyrics connection.
 
         playbackManager.$playback
 
@@ -327,7 +338,7 @@ final class AppDelegate:
 
             .store(in: &subscriptions)
 
-        // Debugger controller
+        // Create debugger controller.
 
         debuggerController =
             DebuggerWindowController(
@@ -335,7 +346,44 @@ final class AppDelegate:
                 lyricsManager: lyricsManager
             )
 
-        // Reopen debugger from status bar
+        // Create preferences controller.
+
+        preferencesController =
+            PreferencesWindowController()
+
+        // Register window notifications.
+
+        observeWindowNotifications()
+
+        // Start overlay.
+
+        overlay.showOverlays()
+
+        // Status bar controls.
+
+        statusBarController = StatusBarController(
+            playbackManager: playbackManager,
+            lyricsManager: lyricsManager,
+            overlayManager: overlay
+        )
+
+        // Start playback monitoring.
+
+        playbackManager.start()
+
+        // Respect startup preferences.
+
+        if preferences.openDebuggerOnStartup {
+
+            debuggerController?.show()
+        }
+    }
+
+    // MARK: - Window Notifications
+
+    private func observeWindowNotifications() {
+
+        // Open debugger.
 
         NotificationCenter.default.publisher(
             for: .showLyricBarDebugger
@@ -350,10 +398,26 @@ final class AppDelegate:
 
         .store(in: &subscriptions)
 
-        // Listen for activation requests
+        // Open settings.
+
+        NotificationCenter.default.publisher(
+            for: .showLyricBarSettings
+        )
+
+        .receive(on: RunLoop.main)
+
+        .sink { [weak self] _ in
+
+            self?.preferencesController?.show()
+        }
+
+        .store(in: &subscriptions)
+
+        // Handle activation requests
         // from duplicate instances.
 
         DistributedNotificationCenter.default()
+
             .publisher(for: activationNotification)
 
             .receive(on: RunLoop.main)
@@ -364,26 +428,6 @@ final class AppDelegate:
             }
 
             .store(in: &subscriptions)
-
-        // Start overlay
-
-        overlay.showOverlays()
-
-        // Status bar controls
-
-        statusBarController = StatusBarController(
-            playbackManager: playbackManager,
-            lyricsManager: lyricsManager,
-            overlayManager: overlay
-        )
-
-        // Start playback monitoring
-
-        playbackManager.start()
-
-        // Preserve existing startup behaviour
-
-        debuggerController?.show()
     }
 
     // MARK: - Duplicate Instance Handling
@@ -411,12 +455,13 @@ final class AppDelegate:
             options: [.activateAllWindows]
         )
 
-        DistributedNotificationCenter.default().postNotificationName(
-            activationNotification,
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+        DistributedNotificationCenter.default()
+            .postNotificationName(
+                activationNotification,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
     }
 
     // MARK: - Application Shutdown

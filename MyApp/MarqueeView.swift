@@ -9,20 +9,31 @@ final class MarqueeView: NSView {
     private let playbackManager: PlaybackManager
     private let lyricsManager: LyricsManager
 
+    private let preferences =
+        PreferencesManager.shared
+
     private let horizontalOffset: CGFloat
     private let screenWidth: CGFloat
 
     // MARK: - Appearance
 
-    private let inactiveOpacity: CGFloat = 0.35
-    private let upcomingWordOpacity: CGFloat = 0.50
-    private let activeOpacity: CGFloat = 1.0
+    private var inactiveOpacity: CGFloat {
+        CGFloat(preferences.inactiveOpacity)
+    }
+
+    private var upcomingWordOpacity: CGFloat {
+        CGFloat(preferences.upcomingWordOpacity)
+    }
+
+    private var activeOpacity: CGFloat {
+        CGFloat(preferences.activeOpacity)
+    }
 
     private let highlightDuration: TimeInterval = 0.25
-    private let wordScaleIn: TimeInterval = 0.18
-    private let wordScaleOut: TimeInterval = 0.22
 
-    private let anchorPosition: CGFloat = 0.85
+    private let wordScaleIn: TimeInterval = 0.18
+
+    private let wordScaleOut: TimeInterval = 0.22
 
     // MARK: - Layer Models
 
@@ -64,10 +75,13 @@ final class MarqueeView: NSView {
     ) {
 
         self.engine = engine
+
         self.playbackManager = playbackManager
+
         self.lyricsManager = lyricsManager
 
         self.horizontalOffset = horizontalOffset
+
         self.screenWidth = screenWidth
 
         super.init(frame: frame)
@@ -206,6 +220,7 @@ final class MarqueeView: NSView {
 
                 textLayer.position = CGPoint(
                     x: segment.imageSize.width / 2,
+
                     y: bounds.height / 2
                 )
 
@@ -245,19 +260,20 @@ final class MarqueeView: NSView {
 
     // MARK: - Line Highlighting
 
-    private func highlightOpacity(
+    private func highlightIntensity(
         for index: Int,
-        at position: TimeInterval
+        at position: TimeInterval,
+        trackDuration: TimeInterval
     ) -> CGFloat {
 
         let segments = engine.segments
 
-        let start = segments[index].line.timestamp
+        let start =
+            segments[index].line.timestamp
 
         let end = index + 1 < segments.count
             ? segments[index + 1].line.timestamp
-            : (playbackManager.playback?.duration
-               ?? start + 5)
+            : trackDuration
 
         let duration = min(
             highlightDuration,
@@ -265,7 +281,8 @@ final class MarqueeView: NSView {
         )
 
         guard duration > 0 else {
-            return inactiveOpacity
+
+            return 0
         }
 
         let fadeIn = smoothstep(
@@ -276,9 +293,16 @@ final class MarqueeView: NSView {
             (position - end) / duration
         )
 
-        return inactiveOpacity +
-            (activeOpacity - inactiveOpacity) *
-            CGFloat(fadeIn * fadeOut)
+        return CGFloat(fadeIn * fadeOut)
+    }
+
+    private func lineOpacity(
+        intensity: CGFloat
+    ) -> CGFloat {
+
+        inactiveOpacity +
+        (activeOpacity - inactiveOpacity) *
+        intensity
     }
 
     // MARK: - Word Animation
@@ -316,7 +340,7 @@ final class MarqueeView: NSView {
 
     private func wordOpacity(
         for word: LyricsWord,
-        lineOpacity: CGFloat,
+        lineIntensity: CGFloat,
         at position: TimeInterval
     ) -> CGFloat {
 
@@ -329,9 +353,9 @@ final class MarqueeView: NSView {
             (activeOpacity - upcomingWordOpacity) *
             CGFloat(progress)
 
-        let lineIntensity =
-            (lineOpacity - inactiveOpacity) /
-            (activeOpacity - inactiveOpacity)
+        // Use the intensity directly.
+        // This works even if active and inactive
+        // opacity have identical values.
 
         return inactiveOpacity +
             (brightness - inactiveOpacity) *
@@ -340,16 +364,17 @@ final class MarqueeView: NSView {
 
     // MARK: - Frame Rendering
 
-    // Called by the shared rendering clock
-    // owned by OverlayManager.
-
     func renderFrame(
         position: TimeInterval,
-        scrollPosition: CGFloat
+        scrollPosition: CGFloat,
+        trackDuration: TimeInterval,
+        anchorPosition: CGFloat
     ) {
 
         guard playbackManager.playback != nil,
+
               !lyricsManager.lines.isEmpty
+
         else {
 
             marqueeLayer.isHidden = true
@@ -364,14 +389,13 @@ final class MarqueeView: NSView {
             rebuildLayers()
         }
 
-        let anchor = screenWidth * anchorPosition
+        let anchor =
+            screenWidth * anchorPosition
 
         let translation =
             anchor -
             scrollPosition -
             horizontalOffset
-
-        // Move the complete lyric strip.
 
         let newPosition = CGPoint(
             x: translation,
@@ -383,7 +407,7 @@ final class MarqueeView: NSView {
             marqueeLayer.position = newPosition
         }
 
-        // Update visible lyric segments.
+        // MARK: Visible Segments
 
         for (index, item) in
             segmentLayers.enumerated() {
@@ -402,19 +426,25 @@ final class MarqueeView: NSView {
             }
 
             guard isVisible else {
+
                 continue
             }
 
-            let lineOpacity = highlightOpacity(
+            let intensity = highlightIntensity(
                 for: index,
-                at: position
+                at: position,
+                trackDuration: trackDuration
             )
 
             // Line-synchronised lyrics.
 
             if let textLayer = item.textLayer {
 
-                let opacity = Float(lineOpacity)
+                let opacity = Float(
+                    lineOpacity(
+                        intensity: intensity
+                    )
+                )
 
                 if textLayer.opacity != opacity {
 
@@ -442,6 +472,7 @@ final class MarqueeView: NSView {
                 }
 
                 guard wordVisible else {
+
                     continue
                 }
 
@@ -454,7 +485,7 @@ final class MarqueeView: NSView {
 
                     wordOpacity(
                         for: word,
-                        lineOpacity: lineOpacity,
+                        lineIntensity: intensity,
                         at: position
                     )
                 )

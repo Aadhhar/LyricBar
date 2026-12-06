@@ -1,38 +1,44 @@
-//
-//  StatusBarController.swift
-//  MyApp
-//
-//  Created by Aadhhar on 07/12/26.
-//
-
-
 
 import AppKit
+import Combine
 
 @MainActor
 final class StatusBarController: NSObject {
 
     private var statusItem: NSStatusItem?
+
     private var visibilityItem: NSMenuItem?
 
     private let playbackManager: PlaybackManager
+
     private let lyricsManager: LyricsManager
+
     private let overlayManager: OverlayManager
 
-    private var lyricsEnabled = true
+    private let preferences =
+        PreferencesManager.shared
+
+    private var subscriptions = Set<AnyCancellable>()
+
+    // MARK: - Initialisation
 
     init(
         playbackManager: PlaybackManager,
         lyricsManager: LyricsManager,
         overlayManager: OverlayManager
     ) {
+
         self.playbackManager = playbackManager
+
         self.lyricsManager = lyricsManager
+
         self.overlayManager = overlayManager
 
         super.init()
 
         setupStatusItem()
+
+        observePreferences()
     }
 
     // MARK: - Status Item
@@ -55,6 +61,7 @@ final class StatusBarController: NSObject {
             image?.isTemplate = true
 
             button.image = image
+
             button.toolTip = "LyricBar"
         }
 
@@ -69,9 +76,55 @@ final class StatusBarController: NSObject {
         )
 
         menu.addItem(title)
+
         menu.addItem(.separator())
 
-        // Show debugger
+        // Enable / Disable Lyrics
+
+        let visibility = NSMenuItem(
+            title: "Enable Lyrics",
+            action: #selector(toggleLyrics),
+            keyEquivalent: ""
+        )
+
+        visibility.target = self
+
+        visibility.state =
+            preferences.lyricsEnabled ? .on : .off
+
+        visibilityItem = visibility
+
+        menu.addItem(visibility)
+
+        // Refresh Lyrics
+
+        let refresh = NSMenuItem(
+            title: "Refresh Lyrics",
+            action: #selector(refreshLyrics),
+            keyEquivalent: ""
+        )
+
+        refresh.target = self
+
+        menu.addItem(refresh)
+
+        menu.addItem(.separator())
+
+        // Settings
+
+        let settings = NSMenuItem(
+            title: "Settings…",
+            action: #selector(showSettings),
+            keyEquivalent: ","
+        )
+
+        settings.target = self
+
+        settings.keyEquivalentModifierMask = [.command]
+
+        menu.addItem(settings)
+
+        // Debugger
 
         let debugger = NSMenuItem(
             title: "Show Debugger",
@@ -83,32 +136,6 @@ final class StatusBarController: NSObject {
 
         menu.addItem(debugger)
 
-        // Toggle lyrics
-
-        let visibility = NSMenuItem(
-            title: "Enable Lyrics",
-            action: #selector(toggleLyrics),
-            keyEquivalent: ""
-        )
-
-        visibility.target = self
-        visibility.state = .on
-
-        visibilityItem = visibility
-
-        menu.addItem(visibility)
-
-        // Refresh lyrics
-
-        let refresh = NSMenuItem(
-            title: "Refresh Lyrics",
-            action: #selector(refreshLyrics),
-            keyEquivalent: ""
-        )
-
-        refresh.target = self
-
-        menu.addItem(refresh)
         menu.addItem(.separator())
 
         // Quit
@@ -126,44 +153,60 @@ final class StatusBarController: NSObject {
         item.menu = menu
     }
 
+    // MARK: - Preferences Observation
+
+    private func observePreferences() {
+
+        preferences.$lyricsEnabled
+
+            .removeDuplicates()
+
+            .receive(on: RunLoop.main)
+
+            .sink { [weak self] enabled in
+
+                guard let self else {
+                    return
+                }
+
+                self.visibilityItem?.state =
+                    enabled ? .on : .off
+
+                self.overlayManager.setEnabled(
+                    enabled
+                )
+            }
+
+            .store(in: &subscriptions)
+    }
+
     // MARK: - Actions
+
+    @objc private func showSettings() {
+
+        NotificationCenter.default.post(
+            name: .showLyricBarSettings,
+            object: nil
+        )
+    }
 
     @objc private func showDebugger() {
 
-        NSApp.activate(ignoringOtherApps: true)
-
-        if let window = NSApp.windows.first(where: {
-            $0.identifier?.rawValue == "LyricBarDebugger"
-        }) {
-
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-
-            window.makeKeyAndOrderFront(nil)
-
-        } else {
-
-            NotificationCenter.default.post(
-                name: .showLyricBarDebugger,
-                object: nil
-            )
-        }
+        NotificationCenter.default.post(
+            name: .showLyricBarDebugger,
+            object: nil
+        )
     }
 
     @objc private func toggleLyrics() {
 
-        lyricsEnabled.toggle()
-
-        visibilityItem?.state =
-            lyricsEnabled ? .on : .off
-
-        overlayManager.setEnabled(lyricsEnabled)
+        preferences.lyricsEnabled.toggle()
     }
 
     @objc private func refreshLyrics() {
 
-        guard let song = playbackManager.playback else {
+        guard let song = playbackManager.playback
+        else {
             return
         }
 
@@ -171,12 +214,22 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func quitApplication() {
+
         NSApp.terminate(nil)
     }
 }
 
+// MARK: - Application Notifications
+
 extension Notification.Name {
 
     static let showLyricBarDebugger =
-        Notification.Name("showLyricBarDebugger")
+        Notification.Name(
+            "showLyricBarDebugger"
+        )
+
+    static let showLyricBarSettings =
+        Notification.Name(
+            "showLyricBarSettings"
+        )
 }
