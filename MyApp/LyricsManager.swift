@@ -1,6 +1,7 @@
 
 import Foundation
 import Combine
+import Network
 
 @MainActor
 final class LyricsManager: ObservableObject {
@@ -8,76 +9,323 @@ final class LyricsManager: ObservableObject {
     // MARK: - Published State
 
     @Published private(set) var lines: [LyricsLine] = []
+
     @Published private(set) var plainLyrics: String?
 
     @Published private(set) var isLoading = false
+
     @Published private(set) var error: String?
 
     @Published private(set) var trackOffset: Double = 0
 
     @Published private(set) var isRefreshing = false
+
     @Published private(set) var refreshError: String?
 
-    // MARK: - Internal State
+    // MARK: - Providers
 
     private let provider = LyricsProvider()
+
     private let diskCache = LyricsCache()
 
+    // MARK: - Memory Cache
+
     private var cache: [String: LyricsResponse] = [:]
+
+    private var cacheOrder: [String] = []
+
+    private let memoryCacheLimit = 32
+
     private var attemptedUpgrades: Set<String> = []
 
+    // MARK: - Current Track
+
     private var currentTrackID: String?
+
+    private var currentSong: PlaybackInfo?
+
+    // MARK: - Request Lifecycle
+
     private var fetchTask: Task<Void, Never>?
 
+    private var retryTask: Task<Void, Never>?
+
+    private var requestGeneration = 0
+
+    private var retryAttempt = 0
+
+    private let retryIntervals: [Double] = [
+        5, 15, 30, 60
+    ]
+
+    private var hasFailedInitialFetch = false
+
+    private var isShutDown = false
+
+    // MARK: - Network Monitoring
+
+    private var networkMonitor: NWPathMonitor?
+
+    private let networkQueue = DispatchQueue(
+        label: "com.aadhhar.lyricbar.network"
+    )
+
+    private var networkAvailable: Bool?
+
+    // MARK: - Track Offsets
+
     private var trackOffsets: [String: Double] =
+
         UserDefaults.standard.dictionary(
             forKey: "lyricsTrackOffsets"
         ) as? [String: Double] ?? [:]
+
+    // MARK: - Initialisation
+
+    init() {
+
+        startNetworkMonitoring()
+    }
+
+    // MARK: - Network Monitoring
+
+    private func startNetworkMonitoring() {
+
+        guard networkMonitor == nil else {
+            return
+        }
+
+        let monitor = NWPathMonitor()
+
+        monitor.pathUpdateHandler = {
+            [weak self] path in
+
+            let available =
+                path.status == .satisfied
+
+            Task { @MainActor [weak self] in
+
+                self?.handleNetworkChange(
+                    available: available
+                )
+            }
+        }
+
+        monitor.start(queue: networkQueue)
+
+        networkMonitor = monitor
+    }
+
+    private func handleNetworkChange(
+        available: Bool
+    ) {
+
+        guard !isShutDown else {
+            return
+        }
+
+        let previousAvailability =
+            networkAvailable
+
+        networkAvailable = available
+
+        if !available {
+
+            retryTask?.cancel()
+
+            retryTask = nil
+
+            return
+        }
+
+        // Retry immediately after reconnecting.
+
+        if previousAvailability != true,
+
+           hasFailedInitialFetch,
+
+           !isLoading,
+
+           !isRefreshing,
+
+           let song = currentSong {
+
+            retryAttempt = 0
+
+            beginInitialFetch(for: song)
+        }
+    }
+
+    // MARK: - LRU Cache
+
+    private func cachedResponse(
+        for trackID: String
+    ) -> LyricsResponse? {
+
+        guard let response = cache[trackID] else {
+            return nil
+        }
+
+        touchCacheEntry(trackID)
+
+        return response
+    }
+
+    private func touchCacheEntry(
+        _ trackID: String
+    ) {
+
+        cacheOrder.removeAll {
+            $0 == trackID
+        }
+
+        cacheOrder.append(trackID)
+    }
+
+    private func storeInMemory(
+        _ response: LyricsResponse,
+        for trackID: String
+    ) {
+
+        cache[trackID] = response
+
+        touchCacheEntry(trackID)
+
+        while cacheOrder.count > memoryCacheLimit {
+
+            let oldestTrackID =
+                cacheOrder.removeFirst()
+
+            cache.removeValue(
+                forKey: oldestTrackID
+            )
+
+            attemptedUpgrades.remove(
+                oldestTrackID
+            )
+        }
+    }
+
+    private func saveResponse(
+        _ response: LyricsResponse,
+        for trackID: String
+    ) {
+
+        storeInMemory(
+            response,
+            for: trackID
+        )
+
+        diskCache.save(
+            response,
+            for: trackID
+        )
+    }
+
+    // MARK: - Request Cancellation
+
+    private func cancelRequests() {
+
+        requestGeneration += 1
+
+        fetchTask?.cancel()
+
+        fetchTask = nil
+
+        retryTask?.cancel()
+
+        retryTask = nil
+    }
+
+    private func requestIsCurrent(
+        generation: Int,
+        trackID: String
+    ) -> Bool {
+
+        !isShutDown &&
+
+        !Task.isCancelled &&
+
+        requestGeneration == generation &&
+
+        currentTrackID == trackID
+    }
 
     // MARK: - Track Updates
 
     func update(for song: PlaybackInfo?) {
 
+        guard !isShutDown else {
+            return
+        }
+
         guard let song else {
 
-            fetchTask?.cancel()
-            fetchTask = nil
+            cancelRequests()
 
             currentTrackID = nil
 
+            currentSong = nil
+
             lines = []
+
             plainLyrics = nil
+
             error = nil
+
             trackOffset = 0
 
             isLoading = false
+
             isRefreshing = false
+
             refreshError = nil
+
+            retryAttempt = 0
+
+            hasFailedInitialFetch = false
 
             return
         }
+
+        // Retain the most recent playback information.
+
+        currentSong = song
 
         guard song.trackID != currentTrackID else {
             return
         }
 
-        fetchTask?.cancel()
-        fetchTask = nil
+        // Cancel requests belonging to the previous song.
+
+        cancelRequests()
 
         currentTrackID = song.trackID
-        trackOffset = trackOffsets[song.trackID] ?? 0
+
+        trackOffset =
+            trackOffsets[song.trackID] ?? 0
 
         lines = []
+
         plainLyrics = nil
+
         error = nil
 
         isLoading = false
+
         isRefreshing = false
+
         refreshError = nil
+
+        retryAttempt = 0
+
+        hasFailedInitialFetch = false
 
         // Stage 1: Memory cache
 
-        if let cached = cache[song.trackID] {
+        if let cached = cachedResponse(
+            for: song.trackID
+        ) {
 
             print("Lyrics loaded from memory cache")
 
@@ -99,7 +347,10 @@ final class LyricsManager: ObservableObject {
 
             print("Lyrics loaded from disk cache")
 
-            cache[song.trackID] = cached
+            storeInMemory(
+                cached,
+                for: song.trackID
+            )
 
             apply(cached)
 
@@ -113,124 +364,294 @@ final class LyricsManager: ObservableObject {
 
         // Stage 3: Network retrieval
 
+        beginInitialFetch(for: song)
+    }
+
+    // MARK: - Initial Lyrics Retrieval
+
+    private func beginInitialFetch(
+        for song: PlaybackInfo
+    ) {
+
+        guard !isShutDown,
+
+              currentTrackID == song.trackID,
+
+              !isLoading,
+
+              !isRefreshing
+
+        else {
+            return
+        }
+
+        cancelRequests()
+
+        guard networkAvailable != false else {
+
+            hasFailedInitialFetch = true
+
+            error = "Waiting for network connection"
+
+            return
+        }
+
+        let generation = requestGeneration
+
         isLoading = true
 
-        fetchTask = Task {
+        error = nil
+
+        fetchTask = Task { [weak self] in
+
+            guard let self else {
+                return
+            }
 
             do {
 
-                let response = try await provider
+                let response = try await self.provider
                     .fetchLyrics(for: song)
 
-                guard !Task.isCancelled,
-                      currentTrackID == song.trackID
-                else {
+                guard self.requestIsCurrent(
+                    generation: generation,
+                    trackID: song.trackID
+                ) else {
                     return
                 }
 
-                cache[song.trackID] = response
-
-                diskCache.save(
+                self.saveResponse(
                     response,
                     for: song.trackID
                 )
 
-                apply(response)
+                self.apply(response)
 
-                isLoading = false
+                self.isLoading = false
 
-                attemptedUpgrades.insert(song.trackID)
+                self.hasFailedInitialFetch = false
+
+                self.retryAttempt = 0
+
+                self.attemptedUpgrades.insert(
+                    song.trackID
+                )
+
+                self.fetchTask = nil
 
             } catch {
 
-                guard !Task.isCancelled,
-                      currentTrackID == song.trackID
-                else {
+                guard self.requestIsCurrent(
+                    generation: generation,
+                    trackID: song.trackID
+                ) else {
                     return
                 }
 
-                self.error = error.localizedDescription
+                self.error =
+                    error.localizedDescription
 
-                isLoading = false
+                self.isLoading = false
+
+                self.hasFailedInitialFetch = true
+
+                self.fetchTask = nil
+
+                self.scheduleRetry()
             }
+        }
+    }
+
+    // MARK: - Automatic Retry
+
+    private func scheduleRetry() {
+
+        retryTask?.cancel()
+
+        retryTask = nil
+
+        guard !isShutDown,
+
+              hasFailedInitialFetch,
+
+              networkAvailable != false,
+
+              retryAttempt < retryIntervals.count,
+
+              let trackID = currentTrackID
+
+        else {
+            return
+        }
+
+        let delay =
+            retryIntervals[retryAttempt]
+
+        retryAttempt += 1
+
+        let generation = requestGeneration
+
+        retryTask = Task {
+            @MainActor [weak self] in
+
+            do {
+
+                try await Task.sleep(
+                    for: .seconds(delay)
+                )
+
+            } catch {
+
+                return
+            }
+
+            guard let self,
+
+                  self.requestIsCurrent(
+                    generation: generation,
+                    trackID: trackID
+                  ),
+
+                  self.hasFailedInitialFetch,
+
+                  let song = self.currentSong
+
+            else {
+                return
+            }
+
+            self.retryTask = nil
+
+            self.beginInitialFetch(
+                for: song
+            )
         }
     }
 
     // MARK: - Manual Lyrics Refresh
 
-    func refreshLyrics(for song: PlaybackInfo) {
+    func refreshLyrics(
+        for song: PlaybackInfo
+    ) {
 
-        guard currentTrackID == song.trackID,
+        guard !isShutDown,
+
+              currentTrackID == song.trackID,
+
               !isRefreshing,
+
               !isLoading
+
         else {
             return
         }
 
-        fetchTask?.cancel()
+        // If the initial fetch failed, manual
+        // refresh restarts the retrieval process.
 
-        attemptedUpgrades.insert(song.trackID)
+        if hasFailedInitialFetch {
+
+            retryAttempt = 0
+
+            beginInitialFetch(
+                for: song
+            )
+
+            return
+        }
+
+        cancelRequests()
+
+        guard networkAvailable != false else {
+
+            refreshError =
+                "No network connection"
+
+            return
+        }
+
+        attemptedUpgrades.insert(
+            song.trackID
+        )
+
+        let generation = requestGeneration
 
         isRefreshing = true
+
         refreshError = nil
 
-        fetchTask = Task {
+        fetchTask = Task { [weak self] in
+
+            guard let self else {
+                return
+            }
 
             do {
 
-                let response = try await provider
+                let response = try await self.provider
                     .fetchLyrics(for: song)
 
-                guard !Task.isCancelled,
-                      currentTrackID == song.trackID
-                else {
+                guard self.requestIsCurrent(
+                    generation: generation,
+                    trackID: song.trackID
+                ) else {
                     return
                 }
 
-                // Prevent replacing existing lyrics
-                // with a lower-quality response.
+                // Preserve higher-quality cached lyrics.
 
-                if let existing = cache[song.trackID],
-                   quality(of: response) < quality(of: existing) {
+                if let existing =
+                    self.cache[song.trackID],
 
-                    refreshError = "No better lyrics found"
+                   self.quality(of: response) <
+                    self.quality(of: existing) {
 
-                    isRefreshing = false
-                    isLoading = false
+                    self.refreshError =
+                        "No better lyrics found"
+
+                    self.isRefreshing = false
+
+                    self.fetchTask = nil
 
                     return
                 }
 
-                // Save updated lyrics
-
-                cache[song.trackID] = response
-
-                diskCache.save(
+                self.saveResponse(
                     response,
                     for: song.trackID
                 )
 
-                apply(response)
+                self.apply(response)
 
-                isRefreshing = false
-                isLoading = false
+                self.isRefreshing = false
 
-                print("Lyrics refreshed successfully")
+                self.isLoading = false
+
+                self.fetchTask = nil
+
+                print(
+                    "Lyrics refreshed successfully"
+                )
 
             } catch {
 
-                guard !Task.isCancelled,
-                      currentTrackID == song.trackID
-                else {
+                guard self.requestIsCurrent(
+                    generation: generation,
+                    trackID: song.trackID
+                ) else {
                     return
                 }
 
                 // Preserve existing lyrics on failure.
 
-                refreshError = error.localizedDescription
+                self.refreshError =
+                    error.localizedDescription
 
-                isRefreshing = false
-                isLoading = false
+                self.isRefreshing = false
+
+                self.isLoading = false
+
+                self.fetchTask = nil
             }
         }
     }
@@ -243,13 +664,24 @@ final class LyricsManager: ObservableObject {
     ) {
 
         guard !response.instrumental,
-              !lines.contains(where: { $0.hasWordSync }),
-              !attemptedUpgrades.contains(song.trackID)
+
+              !lines.contains(
+                where: { $0.hasWordSync }
+              ),
+
+              !attemptedUpgrades.contains(
+                song.trackID
+              ),
+
+              networkAvailable != false
+
         else {
             return
         }
 
-        print("Checking for word-synchronised lyrics")
+        print(
+            "Checking for word-synchronised lyrics"
+        )
 
         refreshLyrics(for: song)
     }
@@ -261,15 +693,22 @@ final class LyricsManager: ObservableObject {
     ) -> Int {
 
         if response.instrumental {
+
             return 0
         }
 
         // Quality 3: Word synchronisation
 
         if response.supportsWordSync,
+
            let raw = response.lyricsfile,
-           let parsed = try? LyricsfileParser.parse(raw),
-           parsed.contains(where: { $0.hasWordSync }) {
+
+           let parsed =
+                try? LyricsfileParser.parse(raw),
+
+           parsed.contains(
+                where: { $0.hasWordSync }
+           ) {
 
             return 3
         }
@@ -277,6 +716,7 @@ final class LyricsManager: ObservableObject {
         // Quality 2: Line synchronisation
 
         if let synced = response.syncedLyrics,
+
            !LRCParser.parse(synced).isEmpty {
 
             return 2
@@ -285,6 +725,7 @@ final class LyricsManager: ObservableObject {
         // Quality 1: Plain lyrics
 
         if let plain = response.plainLyrics,
+
            !plain.trimmingCharacters(
                 in: .whitespacesAndNewlines
            ).isEmpty {
@@ -292,46 +733,56 @@ final class LyricsManager: ObservableObject {
             return 1
         }
 
-        // Quality 0: No usable lyrics
-
         return 0
     }
 
     // MARK: - Apply Lyrics Response
 
-    private func apply(_ response: LyricsResponse) {
+    private func apply(
+        _ response: LyricsResponse
+    ) {
 
         plainLyrics = response.plainLyrics
+
         error = nil
 
         if response.instrumental {
 
             lines = []
+
             error = "Instrumental track"
 
             return
         }
 
-        // Priority 1: Word-synchronised lyrics
+        // Priority 1: Word synchronisation
 
         if response.supportsWordSync,
+
            let raw = response.lyricsfile {
 
             do {
 
-                let parsed = try LyricsfileParser.parse(raw)
+                let parsed =
+                    try LyricsfileParser.parse(raw)
 
                 if !parsed.isEmpty,
-                   parsed.contains(where: { $0.hasWordSync }) {
+
+                   parsed.contains(
+                    where: { $0.hasWordSync }
+                   ) {
 
                     lines = parsed
 
                     let wordCount = parsed.reduce(0) {
+
                         $0 + ($1.words?.count ?? 0)
                     }
 
                     print("Lyrics mode: Word sync")
+
                     print("Lines:", parsed.count)
+
                     print("Timed words:", wordCount)
 
                     return
@@ -339,15 +790,19 @@ final class LyricsManager: ObservableObject {
 
             } catch {
 
-                print("Lyricsfile parsing failed:", error)
+                print(
+                    "Lyricsfile parsing failed:",
+                    error
+                )
             }
         }
 
-        // Priority 2: Line-synchronised lyrics
+        // Priority 2: Line synchronisation
 
         if let synced = response.syncedLyrics {
 
-            let parsed = LRCParser.parse(synced)
+            let parsed =
+                LRCParser.parse(synced)
 
             if !parsed.isEmpty {
 
@@ -359,18 +814,18 @@ final class LyricsManager: ObservableObject {
             }
         }
 
-        // No synchronised lyrics available
-
         lines = []
 
         // Priority 3: Plain lyrics
 
         if let plain = response.plainLyrics,
+
            !plain.trimmingCharacters(
                 in: .whitespacesAndNewlines
            ).isEmpty {
 
-            error = "Synchronised lyrics unavailable"
+            error =
+                "Synchronised lyrics unavailable"
 
             return
         }
@@ -382,11 +837,22 @@ final class LyricsManager: ObservableObject {
 
     func adjustOffset(by amount: Double) {
 
-        guard let trackID = currentTrackID else {
+        guard let trackID = currentTrackID,
+
+              amount.isFinite
+
+        else {
             return
         }
 
-        trackOffset += amount
+        let newOffset =
+            trackOffset + amount
+
+        guard newOffset.isFinite else {
+            return
+        }
+
+        trackOffset = newOffset
 
         trackOffsets[trackID] = trackOffset
 
@@ -397,6 +863,7 @@ final class LyricsManager: ObservableObject {
     }
 
     func resetOffset() {
+
         adjustOffset(by: -trackOffset)
     }
 
@@ -410,6 +877,7 @@ final class LyricsManager: ObservableObject {
             position + trackOffset
 
         return lines.lastIndex {
+
             $0.timestamp <= correctedPosition
         }
     }
@@ -425,5 +893,42 @@ final class LyricsManager: ObservableObject {
         }
 
         return lines[index]
+    }
+
+    // MARK: - Resource Cleanup
+
+    func shutdown() {
+
+        guard !isShutDown else {
+            return
+        }
+
+        isShutDown = true
+
+        cancelRequests()
+
+        networkMonitor?.cancel()
+
+        networkMonitor = nil
+
+        cache.removeAll()
+
+        cacheOrder.removeAll()
+
+        attemptedUpgrades.removeAll()
+
+        currentSong = nil
+
+        currentTrackID = nil
+
+        lines = []
+
+        plainLyrics = nil
+
+        isLoading = false
+
+        isRefreshing = false
+
+        hasFailedInitialFetch = false
     }
 }

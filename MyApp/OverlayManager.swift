@@ -8,31 +8,31 @@ final class OverlayManager {
 
     private var windows: [NSWindow] = []
 
+    private let displayManager = DisplayManager()
     private let cursorMonitor = CursorMonitor()
-
     private let engine = MarqueeEngine()
 
     private let playbackManager: PlaybackManager
-
     private let lyricsManager: LyricsManager
 
-    private let preferences =
-        PreferencesManager.shared
+    private let preferences = PreferencesManager.shared
 
     private var subscriptions = Set<AnyCancellable>()
 
+    private var displayConfiguration:
+        DisplayManager.Configuration?
+
     private var cursorAllowsVisibility = true
-
     private var overlaysVisible = false
-
     private var isEnabled = true
 
-    private var screenWidth: CGFloat = 0
+    private var isInitialised = false
+    private var isReconfiguring = false
+    private var isSuspended = false
 
     // MARK: - Shared Rendering Clock
 
     private var renderTimer: Timer?
-
     private var currentFrameRate: Int?
 
     private var configuredFrameRate: Int {
@@ -57,7 +57,6 @@ final class OverlayManager {
     ) {
 
         self.playbackManager = playbackManager
-
         self.lyricsManager = lyricsManager
     }
 
@@ -66,7 +65,6 @@ final class OverlayManager {
     func setEnabled(_ enabled: Bool) {
 
         guard isEnabled != enabled else {
-
             return
         }
 
@@ -75,11 +73,72 @@ final class OverlayManager {
         updateVisibility()
     }
 
+    // MARK: - System Lifecycle
+
+    func suspend() {
+
+        guard !isSuspended else {
+            return
+        }
+
+        isSuspended = true
+
+        stopRendering()
+
+        cursorMonitor.stop()
+
+        cursorAllowsVisibility = true
+
+        overlaysVisible = false
+
+        NSAnimationContext.runAnimationGroup {
+
+            context in
+
+            context.duration = 0
+
+            for window in windows {
+
+                window.animator().alphaValue = 0
+            }
+        }
+    }
+
+    func resume() {
+
+        guard isSuspended else {
+            return
+        }
+
+        isSuspended = false
+
+        refreshDisplayConfiguration(force: true)
+    }
+
+    func shutdown() {
+
+        isSuspended = true
+
+        isInitialised = false
+
+        stopRendering()
+
+        cursorMonitor.stop()
+
+        cursorMonitor.onVisibilityChanged = nil
+
+        subscriptions.removeAll()
+
+        overlaysVisible = false
+
+        destroyOverlayWindows()
+
+        displayConfiguration = nil
+    }
+
     // MARK: - Preferences
 
     private func observePreferences() {
-
-        engine.applyPreferences(preferences)
 
         // Layout preferences.
 
@@ -116,7 +175,6 @@ final class OverlayManager {
             .sink { [weak self] _ in
 
                 guard let self else {
-
                     return
                 }
 
@@ -161,6 +219,7 @@ final class OverlayManager {
             .sink { [weak self] _ in
 
                 self?.updateVisibility()
+
                 self?.renderFrame()
             }
 
@@ -197,12 +256,150 @@ final class OverlayManager {
             .store(in: &subscriptions)
     }
 
+    // MARK: - Display Observation
+
+    private func observeDisplayChanges() {
+
+        NotificationCenter.default.publisher(
+
+            for:
+                NSApplication
+                .didChangeScreenParametersNotification
+
+        )
+
+        .debounce(
+            for: .milliseconds(300),
+            scheduler: RunLoop.main
+        )
+
+        .sink { [weak self] _ in
+
+            self?.refreshDisplayConfiguration()
+        }
+
+        .store(in: &subscriptions)
+    }
+
+    // MARK: - Display Configuration
+
+    func refreshDisplayConfiguration(
+        force: Bool = false
+    ) {
+
+        guard isInitialised,
+
+              !isReconfiguring,
+
+              !isSuspended
+
+        else {
+            return
+        }
+
+        let newConfiguration =
+            displayManager.currentConfiguration()
+
+        // Avoid unnecessary window reconstruction.
+
+        if !force,
+
+           displayConfiguration == newConfiguration {
+
+            return
+        }
+
+        isReconfiguring = true
+
+        // Suspend rendering before removing windows.
+
+        stopRendering()
+
+        cursorMonitor.stop()
+
+        overlaysVisible = false
+
+        cursorAllowsVisibility = true
+
+        destroyOverlayWindows()
+
+        displayConfiguration = newConfiguration
+
+        // No display currently available.
+
+        guard let configuration = newConfiguration else {
+
+            isReconfiguring = false
+
+            return
+        }
+
+        // Recalculate effective font size.
+
+        engine.setAvailableHeight(
+            configuration.overlayHeight
+        )
+
+        engine.applyPreferences(preferences)
+
+        // Configure cursor monitoring for
+        // the selected display.
+
+        cursorMonitor.configure(
+            for: configuration
+        )
+
+        // Reconstruct overlay windows.
+
+        for frame in configuration.overlayFrames {
+
+            createOverlay(
+
+                frame: frame,
+
+                horizontalOffset:
+                    configuration.horizontalOffset(
+                        for: frame
+                    ),
+
+                screenWidth:
+                    configuration.screenWidth
+            )
+        }
+
+        isReconfiguring = false
+
+        updateVisibility()
+    }
+
+    // MARK: - Window Destruction
+
+    private func destroyOverlayWindows() {
+
+        for window in windows {
+
+            window.orderOut(nil)
+
+            window.contentView = nil
+
+            window.close()
+        }
+
+        windows.removeAll()
+    }
+
     // MARK: - Overlay Availability
 
     private var lyricsAvailable: Bool {
 
+        displayConfiguration != nil &&
+
+        !windows.isEmpty &&
+
         playbackManager.playback != nil &&
+
         !lyricsManager.lines.isEmpty &&
+
         !preferences.lyricsFullyTransparent
     }
 
@@ -211,6 +408,10 @@ final class OverlayManager {
     private func updateCursorMonitoring() {
 
         let shouldMonitor =
+
+            !isSuspended &&
+
+            !isReconfiguring &&
 
             isEnabled &&
 
@@ -234,9 +435,17 @@ final class OverlayManager {
 
     private func renderFrame() {
 
-        guard overlaysVisible,
+        guard !isReconfiguring,
 
-              let song = playbackManager.playback,
+              !isSuspended,
+
+              overlaysVisible,
+
+              let configuration =
+                displayConfiguration,
+
+              let song =
+                playbackManager.playback,
 
               !lyricsManager.lines.isEmpty
 
@@ -245,15 +454,22 @@ final class OverlayManager {
             return
         }
 
+        // Update shared lyric geometry once.
+
         engine.update(
             lines: lyricsManager.lines
         )
+
+        // Calculate a shared playback timestamp.
 
         let position = max(
             0,
             song.estimatedPosition +
             lyricsManager.trackOffset
         )
+
+        // Apply the track timing offset to
+        // the endpoint as well.
 
         let adjustedDuration = max(
             0,
@@ -264,16 +480,21 @@ final class OverlayManager {
         let anchorPosition =
             CGFloat(preferences.anchorPosition)
 
+        // Calculate shared horizontal position.
+
         let scrollPosition = engine.scrollPosition(
 
             at: position,
 
             trackDuration: adjustedDuration,
 
-            screenWidth: screenWidth,
+            screenWidth: configuration.screenWidth,
 
             anchorPosition: anchorPosition
         )
+
+        // Update all overlay windows in a single
+        // Core Animation transaction.
 
         CATransaction.begin()
 
@@ -311,7 +532,22 @@ final class OverlayManager {
 
     private func startRendering() {
 
+        guard isInitialised,
+
+              !isSuspended,
+
+              !isReconfiguring,
+
+              overlaysVisible
+
+        else {
+            return
+        }
+
         let frameRate = configuredFrameRate
+
+        // Preserve the existing timer when
+        // the rendering frequency is unchanged.
 
         if renderTimer != nil,
 
@@ -370,6 +606,12 @@ final class OverlayManager {
 
         let shouldAnimate =
 
+            isInitialised &&
+
+            !isSuspended &&
+
+            !isReconfiguring &&
+
             overlaysVisible &&
 
             playbackManager.playback?.state == .playing
@@ -393,49 +635,16 @@ final class OverlayManager {
 
     func showOverlays() {
 
-        guard windows.isEmpty else {
+        guard !isInitialised else {
 
             return
         }
 
-        guard let screen = NSScreen.main,
+        isInitialised = true
 
-              let leftArea =
-                screen.auxiliaryTopLeftArea,
+        isSuspended = false
 
-              let rightArea =
-                screen.auxiliaryTopRightArea
-
-        else {
-
-            return
-        }
-
-        screenWidth = screen.frame.width
-
-        // Fit typography to the smaller
-        // of the two overlay heights.
-
-        engine.setAvailableHeight(
-
-            min(
-                leftArea.height,
-                rightArea.height
-            )
-        )
-
-        for area in [leftArea, rightArea] {
-
-            createOverlay(
-
-                frame: area,
-
-                horizontalOffset:
-                    area.minX - screen.frame.minX,
-
-                screenWidth: screenWidth
-            )
-        }
+        // Cursor visibility changes.
 
         cursorMonitor.onVisibilityChanged = {
             [weak self] visible in
@@ -456,7 +665,24 @@ final class OverlayManager {
             self.updateVisibility()
         }
 
+        // Register subscriptions only once.
+
         observePreferences()
+
+        observeDisplayChanges()
+
+        observePlayback()
+
+        // Initialise display geometry.
+
+        refreshDisplayConfiguration(force: true)
+    }
+
+    // MARK: - Playback Observation
+
+    private func observePlayback() {
+
+        // Playback updates.
 
         playbackManager.$playback
 
@@ -469,6 +695,8 @@ final class OverlayManager {
 
             .store(in: &subscriptions)
 
+        // Lyrics updates.
+
         lyricsManager.$lines
 
             .receive(on: RunLoop.main)
@@ -480,6 +708,8 @@ final class OverlayManager {
 
             .store(in: &subscriptions)
 
+        // Timing offset updates.
+
         lyricsManager.$trackOffset
 
             .receive(on: RunLoop.main)
@@ -490,8 +720,6 @@ final class OverlayManager {
             }
 
             .store(in: &subscriptions)
-
-        updateVisibility()
     }
 
     // MARK: - Window Creation
@@ -572,6 +800,17 @@ final class OverlayManager {
 
     private func updateVisibility() {
 
+        guard isInitialised,
+
+              !isReconfiguring,
+
+              !isSuspended
+
+        else {
+
+            return
+        }
+
         updateCursorMonitoring()
 
         let shouldShow =
@@ -589,6 +828,9 @@ final class OverlayManager {
         if shouldShow != overlaysVisible {
 
             overlaysVisible = shouldShow
+
+            // Prepare the correct frame before
+            // revealing the windows.
 
             if shouldShow {
 
@@ -632,7 +874,7 @@ final class OverlayManager {
 
                 window.animator().alphaValue =
                     targetAlpha
-                }
             }
         }
+    }
 }

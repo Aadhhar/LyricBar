@@ -7,19 +7,49 @@ final class CursorMonitor {
     private var timer: Timer?
 
     private var globalMonitor: Any?
+
     private var localMonitor: Any?
 
     private var wasInside: Bool?
+
+    private var monitoredRegion: NSRect?
 
     private(set) var isMonitoring = false
 
     var onVisibilityChanged: ((Bool) -> Void)?
 
-    // MARK: - Lifecycle
+    // MARK: - Display Configuration
+
+    func configure(
+        for configuration: DisplayManager.Configuration
+    ) {
+
+        monitoredRegion = NSRect(
+
+            x: configuration.screenFrame.minX,
+
+            y: configuration.screenFrame.maxY -
+                configuration.overlayHeight,
+
+            width: configuration.screenWidth,
+
+            height: configuration.overlayHeight
+        )
+
+        wasInside = nil
+
+        if isMonitoring {
+
+            checkCursor()
+        }
+    }
+
+    // MARK: - Start Monitoring
 
     func start() {
 
         guard !isMonitoring else {
+
             return
         }
 
@@ -27,72 +57,85 @@ final class CursorMonitor {
 
         wasInside = nil
 
-        // Mouse movement outside LyricBar.
+        let eventMask: NSEvent.EventTypeMask = [
 
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [
-                .mouseMoved,
-                .leftMouseDragged,
-                .rightMouseDragged,
-                .otherMouseDragged
-            ]
-        ) { [weak self] _ in
+            .mouseMoved,
 
-            Task { @MainActor [weak self] in
+            .leftMouseDragged,
 
-                self?.checkCursor()
-            }
-        }
+            .rightMouseDragged,
 
-        // Mouse movement inside LyricBar.
+            .otherMouseDragged
+        ]
 
-        localMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [
-                .mouseMoved,
-                .leftMouseDragged,
-                .rightMouseDragged,
-                .otherMouseDragged
-            ]
-        ) { [weak self] event in
+        // Events outside LyricBar.
 
-            MainActor.assumeIsolated {
+        globalMonitor =
+            NSEvent.addGlobalMonitorForEvents(
+                matching: eventMask
+            ) { [weak self] _ in
 
-                self?.checkCursor()
+                Task { @MainActor in
+
+                    self?.checkCursor()
+                }
             }
 
-            return event
-        }
+        // Events inside LyricBar.
 
-        // Fallback for missed mouse events.
+        localMonitor =
+            NSEvent.addLocalMonitorForEvents(
+                matching: eventMask
+            ) { [weak self] event in
 
-        let fallbackTimer = Timer(
+                MainActor.assumeIsolated {
+
+                    self?.checkCursor()
+                }
+
+                return event
+            }
+
+        // Fallback polling.
+
+        let timer = Timer(
+
             timeInterval: 0.25,
+
             repeats: true
-        ) { [weak self] _ in
+
+        ) { [weak self] timer in
 
             MainActor.assumeIsolated {
 
-                self?.checkCursor()
+                guard let self else {
+
+                    timer.invalidate()
+
+                    return
+                }
+
+                self.checkCursor()
             }
         }
 
-        fallbackTimer.tolerance = 0.05
+        timer.tolerance = 0.05
 
         RunLoop.main.add(
-            fallbackTimer,
+
+            timer,
+
             forMode: .common
         )
 
-        timer = fallbackTimer
+        self.timer = timer
 
         checkCursor()
     }
 
-    func stop() {
+    // MARK: - Stop Monitoring
 
-        guard isMonitoring else {
-            return
-        }
+    func stop() {
 
         isMonitoring = false
 
@@ -103,18 +146,56 @@ final class CursorMonitor {
         if let globalMonitor {
 
             NSEvent.removeMonitor(globalMonitor)
+
+            self.globalMonitor = nil
         }
 
         if let localMonitor {
 
             NSEvent.removeMonitor(localMonitor)
+
+            self.localMonitor = nil
         }
 
-        globalMonitor = nil
-
-        localMonitor = nil
-
         wasInside = nil
+    }
+
+    // MARK: - Monitoring Region
+
+    private func currentRegion() -> NSRect? {
+
+        // Use the explicitly configured display.
+
+        if let monitoredRegion {
+
+            return monitoredRegion
+        }
+
+        // Temporary fallback for compatibility
+        // with the existing OverlayManager.
+
+        guard let screen = NSScreen.main else {
+
+            return nil
+        }
+
+        let height = max(
+
+            screen.safeAreaInsets.top,
+
+            NSStatusBar.system.thickness
+        )
+
+        return NSRect(
+
+            x: screen.frame.minX,
+
+            y: screen.frame.maxY - height,
+
+            width: screen.frame.width,
+
+            height: height
+        )
     }
 
     // MARK: - Cursor Detection
@@ -122,22 +203,30 @@ final class CursorMonitor {
     private func checkCursor() {
 
         guard isMonitoring,
-              let screen = NSScreen.main
+
+              let region = currentRegion()
+
         else {
+
             return
         }
 
-        let mouse = NSEvent.mouseLocation
-
-        let height = screen.safeAreaInsets.top
+        let cursor = NSEvent.mouseLocation
 
         let isInside =
-            mouse.x >= screen.frame.minX &&
-            mouse.x <= screen.frame.maxX &&
-            mouse.y >= screen.frame.maxY - height &&
-            mouse.y <= screen.frame.maxY + 1
 
-        guard isInside != wasInside else {
+            cursor.x >= region.minX &&
+
+            cursor.x <= region.maxX &&
+
+            cursor.y >= region.minY &&
+
+            cursor.y <= region.maxY + 1
+
+        // Notify only when visibility changes.
+
+        guard wasInside != isInside else {
+
             return
         }
 
