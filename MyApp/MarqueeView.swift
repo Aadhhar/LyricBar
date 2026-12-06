@@ -1,5 +1,6 @@
 
 import AppKit
+import QuartzCore
 
 @MainActor
 final class MarqueeView: NSView {
@@ -10,8 +11,6 @@ final class MarqueeView: NSView {
 
     private let horizontalOffset: CGFloat
     private let screenWidth: CGFloat
-
-    private var timer: Timer?
 
     // MARK: - Appearance
 
@@ -25,6 +24,34 @@ final class MarqueeView: NSView {
 
     private let anchorPosition: CGFloat = 0.85
 
+    // MARK: - Layer Models
+
+    private struct WordLayer {
+
+        let segment: MarqueeEngine.WordSegment
+
+        let layer: CALayer
+    }
+
+    private struct SegmentLayer {
+
+        let segment: MarqueeEngine.Segment
+
+        let container: CALayer
+
+        let textLayer: CALayer?
+
+        let wordLayers: [WordLayer]
+    }
+
+    // MARK: - Rendering State
+
+    private let marqueeLayer = CALayer()
+
+    private var segmentLayers: [SegmentLayer] = []
+
+    private var renderedRevision = -1
+
     // MARK: - Initialisation
 
     init(
@@ -35,33 +62,174 @@ final class MarqueeView: NSView {
         horizontalOffset: CGFloat,
         screenWidth: CGFloat
     ) {
+
         self.engine = engine
         self.playbackManager = playbackManager
         self.lyricsManager = lyricsManager
+
         self.horizontalOffset = horizontalOffset
         self.screenWidth = screenWidth
 
         super.init(frame: frame)
 
-        let refreshTimer = Timer(
-            timeInterval: 1.0 / 60.0,
-            repeats: true
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.needsDisplay = true
-            }
-        }
-
-        RunLoop.main.add(
-            refreshTimer,
-            forMode: .common
-        )
-
-        timer = refreshTimer
+        setupLayers()
     }
 
     required init?(coder: NSCoder) {
+
         fatalError("init(coder:) is not supported")
+    }
+
+    // MARK: - Layer Setup
+
+    private func setupLayers() {
+
+        wantsLayer = true
+
+        layer?.backgroundColor = NSColor.black.cgColor
+
+        layer?.masksToBounds = true
+
+        marqueeLayer.anchorPoint = .zero
+
+        marqueeLayer.position = .zero
+
+        marqueeLayer.bounds = CGRect(
+            origin: .zero,
+            size: bounds.size
+        )
+
+        marqueeLayer.masksToBounds = false
+
+        layer?.addSublayer(marqueeLayer)
+    }
+
+    // MARK: - Text Layers
+
+    private func createTextLayer(
+        image: CGImage?,
+        size: CGSize
+    ) -> CALayer {
+
+        let textLayer = CALayer()
+
+        textLayer.contents = image
+
+        textLayer.bounds = CGRect(
+            origin: .zero,
+            size: size
+        )
+
+        textLayer.contentsGravity = .resize
+
+        textLayer.contentsScale = 3
+
+        textLayer.magnificationFilter = .linear
+
+        textLayer.minificationFilter = .linear
+
+        textLayer.anchorPoint = CGPoint(
+            x: 0.5,
+            y: 0.5
+        )
+
+        textLayer.opacity = Float(inactiveOpacity)
+
+        return textLayer
+    }
+
+    // MARK: - Rebuild Layer Hierarchy
+
+    private func rebuildLayers() {
+
+        marqueeLayer.sublayers?.forEach {
+
+            $0.removeFromSuperlayer()
+        }
+
+        segmentLayers.removeAll()
+
+        for segment in engine.segments {
+
+            let container = CALayer()
+
+            container.anchorPoint = .zero
+
+            container.position = CGPoint(
+                x: segment.x,
+                y: 0
+            )
+
+            container.bounds = CGRect(
+                x: 0,
+                y: 0,
+                width: segment.width,
+                height: bounds.height
+            )
+
+            var words: [WordLayer] = []
+
+            var lineLayer: CALayer?
+
+            if !segment.words.isEmpty {
+
+                for item in segment.words {
+
+                    let wordLayer = createTextLayer(
+                        image: item.image,
+                        size: item.imageSize
+                    )
+
+                    wordLayer.position = CGPoint(
+                        x: item.x +
+                            item.reservedWidth / 2,
+
+                        y: bounds.height / 2
+                    )
+
+                    container.addSublayer(wordLayer)
+
+                    words.append(
+                        WordLayer(
+                            segment: item,
+                            layer: wordLayer
+                        )
+                    )
+                }
+
+            } else {
+
+                let textLayer = createTextLayer(
+                    image: segment.image,
+                    size: segment.imageSize
+                )
+
+                textLayer.position = CGPoint(
+                    x: segment.imageSize.width / 2,
+                    y: bounds.height / 2
+                )
+
+                container.addSublayer(textLayer)
+
+                lineLayer = textLayer
+            }
+
+            container.isHidden = true
+
+            marqueeLayer.addSublayer(container)
+
+            segmentLayers.append(
+
+                SegmentLayer(
+                    segment: segment,
+                    container: container,
+                    textLayer: lineLayer,
+                    wordLayers: words
+                )
+            )
+        }
+
+        renderedRevision = engine.revision
     }
 
     // MARK: - Easing
@@ -170,32 +338,31 @@ final class MarqueeView: NSView {
             lineIntensity
     }
 
-    // MARK: - Rendering
+    // MARK: - Frame Rendering
 
-    override func draw(_ dirtyRect: NSRect) {
+    // Called by the shared rendering clock
+    // owned by OverlayManager.
 
-        super.draw(dirtyRect)
+    func renderFrame(
+        position: TimeInterval,
+        scrollPosition: CGFloat
+    ) {
 
-        NSColor.black.setFill()
-        bounds.fill()
-
-        guard let song = playbackManager.playback,
+        guard playbackManager.playback != nil,
               !lyricsManager.lines.isEmpty
         else {
+
+            marqueeLayer.isHidden = true
+
             return
         }
 
-        engine.update(lines: lyricsManager.lines)
+        marqueeLayer.isHidden = false
 
-        let position = max(
-            0,
-            song.estimatedPosition +
-            lyricsManager.trackOffset
-        )
+        if renderedRevision != engine.revision {
 
-        let scrollPosition = engine.scrollPosition(
-            at: position
-        )
+            rebuildLayers()
+        }
 
         let anchor = screenWidth * anchorPosition
 
@@ -204,146 +371,114 @@ final class MarqueeView: NSView {
             scrollPosition -
             horizontalOffset
 
-        for (index, segment) in
-            engine.segments.enumerated() {
+        // Move the complete lyric strip.
+
+        let newPosition = CGPoint(
+            x: translation,
+            y: 0
+        )
+
+        if marqueeLayer.position != newPosition {
+
+            marqueeLayer.position = newPosition
+        }
+
+        // Update visible lyric segments.
+
+        for (index, item) in
+            segmentLayers.enumerated() {
+
+            let segment = item.segment
 
             let x = segment.x + translation
 
-            guard x + segment.width >= 0,
-                  x <= bounds.width
-            else {
+            let isVisible =
+                x + segment.width >= 0 &&
+                x <= bounds.width
+
+            if item.container.isHidden == isVisible {
+
+                item.container.isHidden = !isVisible
+            }
+
+            guard isVisible else {
                 continue
             }
 
-            let opacity = highlightOpacity(
+            let lineOpacity = highlightOpacity(
                 for: index,
                 at: position
             )
 
-            if !segment.words.isEmpty {
+            // Line-synchronised lyrics.
 
-                drawWords(
-                    segment,
-                    x: x,
-                    lineOpacity: opacity,
-                    position: position
-                )
+            if let textLayer = item.textLayer {
 
-            } else {
+                let opacity = Float(lineOpacity)
 
-                drawLine(
-                    segment,
-                    x: x,
-                    opacity: opacity
-                )
-            }
-        }
-    }
+                if textLayer.opacity != opacity {
 
-    // MARK: - Word Rendering
-
-    private func drawWords(
-        _ segment: MarqueeEngine.Segment,
-        x: CGFloat,
-        lineOpacity: CGFloat,
-        position: TimeInterval
-    ) {
-
-        for item in segment.words {
-
-            let word = item.word
-
-            let slotX = x + item.x
-
-            guard slotX + item.reservedWidth >= 0,
-                  slotX <= bounds.width
-            else {
-                continue
+                    textLayer.opacity = opacity
+                }
             }
 
-            let scaleFactor = scale(
-                for: word,
-                at: position
-            )
+            // Word-synchronised lyrics.
 
-            let font = NSFont.systemFont(
-                ofSize: engine.font.pointSize *
-                    scaleFactor,
-                weight: .medium
-            )
+            for wordItem in item.wordLayers {
 
-            let opacity = wordOpacity(
-                for: word,
-                lineOpacity: lineOpacity,
-                at: position
-            )
+                let word = wordItem.segment.word
 
-            let text = word.text
-                .trimmingCharacters(
-                    in: .whitespacesAndNewlines
+                let slotX =
+                    x + wordItem.segment.x
+
+                let wordVisible =
+                    slotX +
+                    wordItem.segment.reservedWidth >= 0 &&
+                    slotX <= bounds.width
+
+                if wordItem.layer.isHidden == wordVisible {
+
+                    wordItem.layer.isHidden = !wordVisible
+                }
+
+                guard wordVisible else {
+                    continue
+                }
+
+                let scaleFactor = scale(
+                    for: word,
+                    at: position
                 )
 
-            let attributes: [
-                NSAttributedString.Key: Any
-            ] = [
-                .font: font,
+                let opacity = Float(
 
-                .foregroundColor: NSColor.white
-                    .withAlphaComponent(opacity)
-            ]
+                    wordOpacity(
+                        for: word,
+                        lineOpacity: lineOpacity,
+                        at: position
+                    )
+                )
 
-            let size = (text as NSString).size(
-                withAttributes: attributes
-            )
+                let transform =
+                    CATransform3DMakeScale(
+                        scaleFactor,
+                        scaleFactor,
+                        1
+                    )
 
-            // Centre the animated word in its fixed slot.
+                if !CATransform3DEqualToTransform(
+                    wordItem.layer.transform,
+                    transform
+                ) {
 
-            let wordX = slotX +
-                (item.reservedWidth - size.width) / 2
+                    wordItem.layer.transform = transform
+                }
 
-            let wordY =
-                (bounds.height - size.height) / 2
+                if wordItem.layer.opacity != opacity {
 
-            (text as NSString).draw(
-                at: NSPoint(
-                    x: wordX,
-                    y: wordY
-                ),
-                withAttributes: attributes
-            )
+                    wordItem.layer.opacity = opacity
+                }
+            }
         }
-    }
-
-    // MARK: - Line-Sync Fallback
-
-    private func drawLine(
-        _ segment: MarqueeEngine.Segment,
-        x: CGFloat,
-        opacity: CGFloat
-    ) {
-
-        let text = segment.line.text.isEmpty
-            ? "♪"
-            : segment.line.text
-
-        let attributes: [
-            NSAttributedString.Key: Any
-        ] = [
-            .font: engine.font,
-
-            .foregroundColor: NSColor.white
-                .withAlphaComponent(opacity)
-        ]
-
-        let size = (text as NSString).size(
-            withAttributes: attributes
-        )
-
-        let y = (bounds.height - size.height) / 2
-
-        (text as NSString).draw(
-            at: NSPoint(x: x, y: y),
-            withAttributes: attributes
-        )
     }
 }

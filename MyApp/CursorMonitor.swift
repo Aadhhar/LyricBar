@@ -5,43 +5,125 @@ import AppKit
 final class CursorMonitor {
 
     private var timer: Timer?
-    private var wasInside = false
+
+    private var globalMonitor: Any?
+    private var localMonitor: Any?
+
+    private var wasInside: Bool?
+
+    private(set) var isMonitoring = false
 
     var onVisibilityChanged: ((Bool) -> Void)?
 
+    // MARK: - Lifecycle
+
     func start() {
 
-        timer?.invalidate()
+        guard !isMonitoring else {
+            return
+        }
 
-        checkCursor()
+        isMonitoring = true
 
-        let refreshTimer = Timer(
-            timeInterval: 1.0 / 60.0,
-            repeats: true
+        wasInside = nil
+
+        // Mouse movement outside LyricBar.
+
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [
+                .mouseMoved,
+                .leftMouseDragged,
+                .rightMouseDragged,
+                .otherMouseDragged
+            ]
         ) { [weak self] _ in
 
-            MainActor.assumeIsolated {
+            Task { @MainActor [weak self] in
+
                 self?.checkCursor()
             }
         }
 
+        // Mouse movement inside LyricBar.
+
+        localMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [
+                .mouseMoved,
+                .leftMouseDragged,
+                .rightMouseDragged,
+                .otherMouseDragged
+            ]
+        ) { [weak self] event in
+
+            MainActor.assumeIsolated {
+
+                self?.checkCursor()
+            }
+
+            return event
+        }
+
+        // Fallback for missed mouse events.
+
+        let fallbackTimer = Timer(
+            timeInterval: 0.25,
+            repeats: true
+        ) { [weak self] _ in
+
+            MainActor.assumeIsolated {
+
+                self?.checkCursor()
+            }
+        }
+
+        fallbackTimer.tolerance = 0.05
+
         RunLoop.main.add(
-            refreshTimer,
+            fallbackTimer,
             forMode: .common
         )
 
-        timer = refreshTimer
+        timer = fallbackTimer
+
+        checkCursor()
     }
 
     func stop() {
 
+        guard isMonitoring else {
+            return
+        }
+
+        isMonitoring = false
+
         timer?.invalidate()
+
         timer = nil
+
+        if let globalMonitor {
+
+            NSEvent.removeMonitor(globalMonitor)
+        }
+
+        if let localMonitor {
+
+            NSEvent.removeMonitor(localMonitor)
+        }
+
+        globalMonitor = nil
+
+        localMonitor = nil
+
+        wasInside = nil
     }
+
+    // MARK: - Cursor Detection
 
     private func checkCursor() {
 
-        guard let screen = NSScreen.main else {
+        guard isMonitoring,
+              let screen = NSScreen.main
+        else {
             return
         }
 

@@ -1,5 +1,6 @@
 
 import AppKit
+import QuartzCore
 
 @MainActor
 final class MarqueeEngine {
@@ -7,21 +8,38 @@ final class MarqueeEngine {
     // MARK: - Layout Models
 
     struct WordSegment {
+
         let word: LyricsWord
+
         let x: CGFloat
         let width: CGFloat
         let reservedWidth: CGFloat
+
+        let image: CGImage?
+        let imageSize: CGSize
     }
 
     struct Segment {
+
         let line: LyricsLine
+
         let x: CGFloat
         let width: CGFloat
+
         let words: [WordSegment]
+
+        let image: CGImage?
+        let imageSize: CGSize
 
         var center: CGFloat {
             x + width / 2
         }
+    }
+
+    private struct TextBitmap {
+
+        let image: CGImage?
+        let size: CGSize
     }
 
     // MARK: - Appearance
@@ -35,10 +53,20 @@ final class MarqueeEngine {
     let wordSpacing: CGFloat = 4
     let wordScale: CGFloat = 1.2
 
+    // Render above Retina resolution so that
+    // enlarged words remain sharp.
+
+    private let bitmapScale: CGFloat = 3
+
     // MARK: - State
 
     private(set) var segments: [Segment] = []
+
+    private(set) var revision: Int = 0
+
     private var previousLines: [LyricsLine] = []
+
+    private var bitmapCache: [String: TextBitmap] = [:]
 
     // MARK: - Layout
 
@@ -49,14 +77,22 @@ final class MarqueeEngine {
         }
 
         previousLines = lines
-        segments = []
+
+        segments.removeAll()
+
+        bitmapCache.removeAll()
 
         var x: CGFloat = 0
 
         for line in lines {
 
             var wordSegments: [WordSegment] = []
+
             var lineWidth: CGFloat = 0
+
+            var lineImage: CGImage?
+
+            var lineImageSize: CGSize = .zero
 
             if let words = line.words,
                !words.isEmpty {
@@ -70,17 +106,22 @@ final class MarqueeEngine {
                             in: .whitespacesAndNewlines
                         )
 
-                    let width = measure(text)
+                    let bitmap = renderText(text)
+
+                    let width = bitmap.size.width
 
                     let reservedWidth =
                         width * wordScale
 
                     wordSegments.append(
+
                         WordSegment(
                             word: word,
                             x: wordX,
                             width: width,
-                            reservedWidth: reservedWidth
+                            reservedWidth: reservedWidth,
+                            image: bitmap.image,
+                            imageSize: bitmap.size
                         )
                     )
 
@@ -98,27 +139,113 @@ final class MarqueeEngine {
                     ? "♪"
                     : line.text
 
-                lineWidth = measure(text)
+                let bitmap = renderText(text)
+
+                lineWidth = bitmap.size.width
+
+                lineImage = bitmap.image
+
+                lineImageSize = bitmap.size
             }
 
             segments.append(
+
                 Segment(
                     line: line,
                     x: x,
                     width: lineWidth,
-                    words: wordSegments
+                    words: wordSegments,
+                    image: lineImage,
+                    imageSize: lineImageSize
                 )
             )
 
             x += lineWidth + spacing
         }
+
+        revision += 1
     }
 
-    private func measure(_ text: String) -> CGFloat {
+    // MARK: - Bitmap Cache
 
-        (text as NSString).size(
-            withAttributes: [.font: font]
-        ).width
+    private func renderText(
+        _ text: String
+    ) -> TextBitmap {
+
+        if let cached = bitmapCache[text] {
+            return cached
+        }
+
+        let attributes: [
+            NSAttributedString.Key: Any
+        ] = [
+            .font: font,
+            .foregroundColor: NSColor.white
+        ]
+
+        let measuredSize = (text as NSString).size(
+            withAttributes: attributes
+        )
+
+        let width = max(
+            1,
+            Int(ceil(measuredSize.width * bitmapScale))
+        )
+
+        let height = max(
+            1,
+            Int(ceil(measuredSize.height * bitmapScale))
+        )
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo:
+                CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+
+            return TextBitmap(
+                image: nil,
+                size: measuredSize
+            )
+        }
+
+        context.scaleBy(
+            x: bitmapScale,
+            y: bitmapScale
+        )
+
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+
+        NSGraphicsContext.saveGraphicsState()
+
+        NSGraphicsContext.current = NSGraphicsContext(
+            cgContext: context,
+            flipped: false
+        )
+
+        (text as NSString).draw(
+            at: .zero,
+            withAttributes: attributes
+        )
+
+        NSGraphicsContext.restoreGraphicsState()
+
+        let bitmap = TextBitmap(
+            image: context.makeImage(),
+            size: measuredSize
+        )
+
+        bitmapCache[text] = bitmap
+
+        return bitmap
     }
 
     // MARK: - Playback
@@ -127,9 +254,24 @@ final class MarqueeEngine {
         at position: TimeInterval
     ) -> Int? {
 
-        segments.lastIndex {
-            $0.line.timestamp <= position
+        var low = 0
+        var high = segments.count
+
+        while low < high {
+
+            let mid = low + (high - low) / 2
+
+            if segments[mid].line.timestamp <= position {
+
+                low = mid + 1
+
+            } else {
+
+                high = mid
+            }
         }
+
+        return low > 0 ? low - 1 : nil
     }
 
     func scrollPosition(
