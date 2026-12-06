@@ -7,36 +7,46 @@ import Combine
 final class PlaybackManager: ObservableObject {
 
     @Published private(set) var playback: PlaybackInfo?
-
     @Published private(set) var error: String?
 
     private let provider = SpotifyProvider()
 
     private var timer: Timer?
-
     private var subscriptions = Set<AnyCancellable>()
 
     private var isMonitoring = false
-
     private var isRefreshing = false
 
     private var pendingRefresh = false
-
     private var pendingMetadataRefresh = false
+
+    private var monitoringGeneration = 0
 
     // MARK: - Polling Configuration
 
     private let playingInterval: TimeInterval = 1.0
-
     private let pausedInterval: TimeInterval = 5.0
-
     private let stoppedInterval: TimeInterval = 5.0
-
     private let closedInterval: TimeInterval = 30.0
 
     private let metadataRefreshInterval: TimeInterval = 60.0
 
     private var lastMetadataRefresh: Date?
+
+    // MARK: - Failure Recovery
+
+    private var consecutiveFailures = 0
+
+    private let failureIntervals: [TimeInterval] = [
+        2, 4, 8, 16, 30
+    ]
+
+    private var nextRetryTime: TimeInterval?
+
+    private var uptime: TimeInterval {
+
+        ProcessInfo.processInfo.systemUptime
+    }
 
     // MARK: - Spotify Notifications
 
@@ -58,36 +68,81 @@ final class PlaybackManager: ObservableObject {
     func start() {
 
         guard !isMonitoring else {
-
             return
         }
 
+        monitoringGeneration += 1
+
         isMonitoring = true
+
+        resetFailureState()
 
         observeSpotifyLifecycle()
 
         observeSpotifyPlayback()
 
-        refresh(forceMetadata: true)
+        refresh(
+            forceMetadata: true,
+            bypassBackoff: true
+        )
     }
 
     func stop() {
 
+        monitoringGeneration += 1
+
         isMonitoring = false
 
         timer?.invalidate()
-
         timer = nil
 
         subscriptions.removeAll()
 
         pendingRefresh = false
-
         pendingMetadataRefresh = false
 
         lastMetadataRefresh = nil
 
+        resetFailureState()
+
         provider.invalidateMetadata()
+    }
+
+    // MARK: - Failure Management
+
+    private func resetFailureState() {
+
+        consecutiveFailures = 0
+
+        nextRetryTime = nil
+    }
+
+    private func handleFailure() {
+
+        consecutiveFailures = min(
+            consecutiveFailures + 1,
+            failureIntervals.count
+        )
+
+        let interval =
+            failureIntervals[consecutiveFailures - 1]
+
+        nextRetryTime = uptime + interval
+
+        lastMetadataRefresh = nil
+
+        provider.invalidateMetadata()
+
+        // Hide potentially incorrect lyrics.
+
+        publishPlayback(nil)
+
+        publishError(
+            provider.lastError ??
+            "Unable to communicate with Spotify"
+        )
+
+        scheduleNextRefresh(after: interval)
     }
 
     // MARK: - Application Lifecycle
@@ -98,13 +153,16 @@ final class PlaybackManager: ObservableObject {
             NSWorkspace.shared.notificationCenter
 
         center.publisher(
-            for: NSWorkspace.didLaunchApplicationNotification
+            for:
+                NSWorkspace
+                .didLaunchApplicationNotification
         )
 
         .merge(
-
             with: center.publisher(
-                for: NSWorkspace.didTerminateApplicationNotification
+                for:
+                    NSWorkspace
+                    .didTerminateApplicationNotification
             )
         )
 
@@ -113,6 +171,8 @@ final class PlaybackManager: ObservableObject {
         .sink { [weak self] notification in
 
             guard let self,
+
+                  self.isMonitoring,
 
                   let application =
                     notification.userInfo?[
@@ -123,7 +183,6 @@ final class PlaybackManager: ObservableObject {
                     self.spotifyBundleIdentifier
 
             else {
-
                 return
             }
 
@@ -131,13 +190,18 @@ final class PlaybackManager: ObservableObject {
 
             self.lastMetadataRefresh = nil
 
-            self.refresh(forceMetadata: true)
+            self.resetFailureState()
+
+            self.refresh(
+                forceMetadata: true,
+                bypassBackoff: true
+            )
         }
 
         .store(in: &subscriptions)
     }
 
-    // MARK: - Distributed Playback Notifications
+    // MARK: - Distributed Notifications
 
     private func observeSpotifyPlayback() {
 
@@ -182,30 +246,37 @@ final class PlaybackManager: ObservableObject {
         timer = nil
 
         guard isMonitoring else {
-
             return
         }
 
+        let generation = monitoringGeneration
+
         let nextTimer = Timer(
-
             timeInterval: interval,
-
             repeats: false
-
         ) { [weak self] _ in
 
             MainActor.assumeIsolated {
 
-                self?.refresh()
+                guard let self,
+
+                      self.isMonitoring,
+
+                      self.monitoringGeneration ==
+                        generation
+
+                else {
+                    return
+                }
+
+                self.refresh()
             }
         }
 
         nextTimer.tolerance = interval * 0.1
 
         RunLoop.main.add(
-
             nextTimer,
-
             forMode: .common
         )
 
@@ -217,7 +288,6 @@ final class PlaybackManager: ObservableObject {
     private var metadataRefreshRequired: Bool {
 
         guard let lastMetadataRefresh else {
-
             return true
         }
 
@@ -229,58 +299,32 @@ final class PlaybackManager: ObservableObject {
     // MARK: - Playback Refresh
 
     private func refresh(
-        forceMetadata: Bool = false
+        forceMetadata: Bool = false,
+        bypassBackoff: Bool = false
     ) {
 
         guard isMonitoring else {
-
             return
         }
 
-        // Prevent overlapping or reentrant
-        // AppleScript execution.
+        // Coalesce reentrant refresh requests.
 
         guard !isRefreshing else {
 
             pendingRefresh = true
 
             pendingMetadataRefresh =
-                pendingMetadataRefresh || forceMetadata
+                pendingMetadataRefresh ||
+                forceMetadata
 
             return
         }
 
-        isRefreshing = true
-
-        defer {
-
-            isRefreshing = false
-
-            if pendingRefresh && isMonitoring {
-
-                let force = pendingMetadataRefresh
-
-                pendingRefresh = false
-
-                pendingMetadataRefresh = false
-
-                DispatchQueue.main.async {
-                    [weak self] in
-
-                    self?.refresh(
-                        forceMetadata: force
-                    )
-                }
-            }
-        }
-
-        timer?.invalidate()
-
-        timer = nil
-
-        // Spotify is not running.
+        // Spotify may have terminated during backoff.
 
         guard provider.isRunning else {
+
+            resetFailureState()
 
             provider.invalidateMetadata()
 
@@ -297,32 +341,132 @@ final class PlaybackManager: ObservableObject {
             return
         }
 
-        // Refresh metadata periodically even if
-        // Spotify's notifications are missed.
+        // Prevent repeated notifications from
+        // bypassing an active failure backoff.
 
-        let shouldRefreshMetadata =
-            forceMetadata ||
-            metadataRefreshRequired ||
-            playback == nil
+        if !bypassBackoff,
 
-        let previousTrackID = playback?.trackID
+           let nextRetryTime,
 
-        let newPlayback = provider.fetchPlayback(
+           uptime < nextRetryTime {
 
-            forceMetadata: shouldRefreshMetadata
-        )
+            if timer == nil ||
+                timer?.isValid == false {
 
-        guard isMonitoring else {
+                scheduleNextRefresh(
+                    after: max(
+                        0.05,
+                        nextRetryTime - uptime
+                    )
+                )
+            }
 
             return
         }
 
-        // Track metadata was refreshed successfully.
+        let generation = monitoringGeneration
 
-        if let newPlayback,
+        isRefreshing = true
 
-           shouldRefreshMetadata ||
-           previousTrackID != newPlayback.trackID {
+        defer {
+
+            isRefreshing = false
+
+            if pendingRefresh && isMonitoring {
+
+                let force = pendingMetadataRefresh
+
+                let pendingGeneration =
+                    monitoringGeneration
+
+                pendingRefresh = false
+                pendingMetadataRefresh = false
+
+                DispatchQueue.main.async {
+                    [weak self] in
+
+                    guard let self,
+
+                          self.monitoringGeneration ==
+                            pendingGeneration
+
+                    else {
+                        return
+                    }
+
+                    self.refresh(
+                        forceMetadata: force
+                    )
+                }
+            }
+        }
+
+        timer?.invalidate()
+
+        timer = nil
+
+        let shouldRefreshMetadata =
+
+            forceMetadata ||
+
+            metadataRefreshRequired ||
+
+            playback == nil ||
+
+            consecutiveFailures > 0
+
+        let previousTrackID =
+            playback?.trackID
+
+        let newPlayback = provider.fetchPlayback(
+            forceMetadata: shouldRefreshMetadata
+        )
+
+        // Discard refresh results from an obsolete
+        // monitoring session.
+
+        guard isMonitoring,
+
+              monitoringGeneration == generation
+
+        else {
+            return
+        }
+
+        // MARK: Spotify Communication Failure
+
+        guard let newPlayback else {
+
+            // A nil result without an error may
+            // indicate no active track.
+
+            if provider.lastError != nil {
+
+                handleFailure()
+
+            } else {
+
+                resetFailureState()
+
+                publishPlayback(nil)
+
+                publishError(nil)
+
+                scheduleNextRefresh(
+                    after: stoppedInterval
+                )
+            }
+
+            return
+        }
+
+        // MARK: Successful Recovery
+
+        resetFailureState()
+
+        if shouldRefreshMetadata ||
+
+            previousTrackID != newPlayback.trackID {
 
             lastMetadataRefresh = Date()
         }
@@ -331,11 +475,11 @@ final class PlaybackManager: ObservableObject {
 
         publishError(provider.lastError)
 
-        // Schedule the next fallback poll.
+        // MARK: Normal Polling
 
         let interval: TimeInterval
 
-        switch newPlayback?.state {
+        switch newPlayback.state {
 
         case .playing:
 
@@ -346,10 +490,6 @@ final class PlaybackManager: ObservableObject {
             interval = pausedInterval
 
         case .stopped:
-
-            interval = stoppedInterval
-
-        case nil:
 
             interval = stoppedInterval
         }
@@ -389,7 +529,9 @@ final class PlaybackManager: ObservableObject {
                 old.state != new.state
 
             let positionChanged =
-                abs(old.position - new.position) > 0.001
+                abs(
+                    old.position - new.position
+                ) > 0.001
 
             if new.state == .playing ||
 
@@ -413,7 +555,6 @@ final class PlaybackManager: ObservableObject {
     ) {
 
         guard error != newError else {
-
             return
         }
 

@@ -13,10 +13,14 @@ struct PreferencesView: View {
     @State private var showResetConfirmation = false
 
     // MARK: - Display Information
+    
+    private var preferredScreen: NSScreen? {
+        DisplayManager().preferredScreen()
+    }
 
     private var menuBarHeight: CGFloat {
 
-        if let screen = NSScreen.main,
+        if let screen = preferredScreen,
 
            let left = screen.auxiliaryTopLeftArea,
 
@@ -54,7 +58,7 @@ struct PreferencesView: View {
 
     private var anchorBehindNotch: Bool {
 
-        guard let screen = NSScreen.main,
+        guard let screen = preferredScreen,
 
               let left = screen.auxiliaryTopLeftArea,
 
@@ -491,7 +495,7 @@ struct PreferencesView: View {
 
                 // Display the actual notch proportions.
 
-                if let screen = NSScreen.main,
+                if let screen = preferredScreen,
 
                    let left = screen.auxiliaryTopLeftArea,
 

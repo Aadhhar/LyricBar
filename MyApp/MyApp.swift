@@ -279,6 +279,8 @@ final class AppDelegate:
     private var preferencesController:
         PreferencesWindowController?
 
+    private var lifecycleManager: LifecycleManager?
+
     private var subscriptions = Set<AnyCancellable>()
 
     private var ownsInstanceLock = false
@@ -309,7 +311,7 @@ final class AppDelegate:
 
         ownsInstanceLock = true
 
-        // Create shared overlay.
+        // Create shared overlay manager.
 
         let overlay = OverlayManager(
             playbackManager: playbackManager,
@@ -317,9 +319,6 @@ final class AppDelegate:
         )
 
         overlayManager = overlay
-
-        // Apply persisted visibility preference
-        // before creating overlay windows.
 
         overlay.setEnabled(
             preferences.lyricsEnabled
@@ -351,15 +350,23 @@ final class AppDelegate:
         preferencesController =
             PreferencesWindowController()
 
+        // Create system lifecycle controller.
+
+        lifecycleManager =
+            LifecycleManager(
+                playbackManager: playbackManager,
+                overlayManager: overlay
+            )
+
         // Register window notifications.
 
         observeWindowNotifications()
 
-        // Start overlay.
+        // Initialise overlay windows.
 
         overlay.showOverlays()
 
-        // Status bar controls.
+        // Create status bar controls.
 
         statusBarController = StatusBarController(
             playbackManager: playbackManager,
@@ -367,7 +374,11 @@ final class AppDelegate:
             overlayManager: overlay
         )
 
-        // Start playback monitoring.
+        // Start system lifecycle monitoring.
+
+        lifecycleManager?.start()
+
+        // Start Spotify monitoring.
 
         playbackManager.start()
 
@@ -383,8 +394,6 @@ final class AppDelegate:
 
     private func observeWindowNotifications() {
 
-        // Open debugger.
-
         NotificationCenter.default.publisher(
             for: .showLyricBarDebugger
         )
@@ -397,8 +406,6 @@ final class AppDelegate:
         }
 
         .store(in: &subscriptions)
-
-        // Open settings.
 
         NotificationCenter.default.publisher(
             for: .showLyricBarSettings
@@ -413,8 +420,7 @@ final class AppDelegate:
 
         .store(in: &subscriptions)
 
-        // Handle activation requests
-        // from duplicate instances.
+        // Duplicate-instance activation.
 
         DistributedNotificationCenter.default()
 
@@ -474,9 +480,36 @@ final class AppDelegate:
             return
         }
 
+        // Cancel pending wake recovery.
+
+        lifecycleManager?.stop()
+
+        // Stop rendering and remove overlays.
+
+        overlayManager?.shutdown()
+
+        // Stop Spotify monitoring.
+
         playbackManager.stop()
+        lyricsManager.shutdown()
+
+        // Remove application subscriptions.
 
         subscriptions.removeAll()
+
+        // Release retained controllers.
+
+        lifecycleManager = nil
+
+        statusBarController = nil
+
+        overlayManager = nil
+
+        debuggerController = nil
+
+        preferencesController = nil
+
+        // Release single-instance lock last.
 
         instanceLock.release()
 
