@@ -71,6 +71,45 @@ struct ContentView: View {
         song: PlaybackInfo
     ) -> some View {
 
+        
+        HStack {
+
+            Button {
+
+                lyrics.refreshLyrics(for: song)
+
+            } label: {
+
+                Label(
+                    "Refresh Lyrics",
+                    systemImage: "arrow.clockwise"
+                )
+            }
+            .disabled(
+                lyrics.isRefreshing || lyrics.isLoading
+            )
+
+            if lyrics.isRefreshing {
+
+                ProgressView()
+                    .controlSize(.small)
+
+                Text("Checking for better lyrics...")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+        }
+
+        if let refreshError = lyrics.refreshError {
+
+            Text(refreshError)
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+
+        
         if lyrics.isLoading {
 
             ProgressView("Fetching lyrics...")
