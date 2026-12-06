@@ -118,23 +118,71 @@ final class LyricsManager: ObservableObject {
         }
     }
 
+    
     private func apply(_ response: LyricsResponse) {
 
         plainLyrics = response.plainLyrics
+        error = nil
+        lines = []
 
         if response.instrumental {
-            lines = []
             error = "Instrumental track"
             return
         }
 
-        if let synced = response.syncedLyrics {
-            lines = LRCParser.parse(synced)
-        } else {
-            lines = []
-            error = "Synchronised lyrics unavailable"
+        // Priority 1: Word-synchronised lyrics
+
+        if response.supportsWordSync,
+           let raw = response.lyricsfile {
+
+            do {
+                let parsed = try LyricsfileParser.parse(raw)
+
+                if !parsed.isEmpty,
+                   parsed.contains(where: { $0.hasWordSync }) {
+
+                    lines = parsed
+
+                    let wordCount = parsed.reduce(0) {
+                        $0 + ($1.words?.count ?? 0)
+                    }
+
+                    print("Lyrics mode: Word sync")
+                    print("Lines:", parsed.count)
+                    print("Timed words:", wordCount)
+
+                    return
+                }
+
+            } catch {
+                print("Lyricsfile parsing failed:", error)
+            }
         }
+
+        // Priority 2: Line-synchronised lyrics
+
+        if let synced = response.syncedLyrics {
+
+            lines = LRCParser.parse(synced)
+
+            if !lines.isEmpty {
+                print("Lyrics mode: Line sync")
+                return
+            }
+        }
+
+        // Priority 3: Plain lyrics
+
+        if let plain = response.plainLyrics,
+           !plain.isEmpty {
+
+            error = "Synchronised lyrics unavailable"
+            return
+        }
+
+        error = "No lyrics available"
     }
+
 
     func currentLineIndex(
         at position: TimeInterval

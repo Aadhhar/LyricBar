@@ -1,6 +1,8 @@
 
 import Foundation
 
+// MARK: - Response Model
+
 struct LyricsResponse: Codable {
 
     let id: Int
@@ -8,10 +10,22 @@ struct LyricsResponse: Codable {
     let artistName: String
     let albumName: String
     let duration: Double
+
     let instrumental: Bool
+
     let plainLyrics: String?
     let syncedLyrics: String?
+
+    let hasWordSync: Bool?
+    let lyricsfile: String?
+
+    var supportsWordSync: Bool {
+        hasWordSync == true &&
+        !(lyricsfile ?? "").isEmpty
+    }
 }
+
+// MARK: - Errors
 
 enum LyricsError: LocalizedError {
 
@@ -22,6 +36,7 @@ enum LyricsError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+
         case .invalidURL:
             return "Invalid lyrics request URL"
 
@@ -37,11 +52,13 @@ enum LyricsError: LocalizedError {
     }
 }
 
+// MARK: - Lyrics Provider
+
 struct LyricsProvider {
 
     private let baseURL = "https://lrclib.net/api"
 
-    // MARK: - Main retrieval method
+    // MARK: - Main Retrieval
 
     func fetchLyrics(
         for song: PlaybackInfo
@@ -50,32 +67,44 @@ struct LyricsProvider {
         var exactMatch: LyricsResponse?
 
         // Stage 1: Exact metadata lookup
+
         do {
+
             let result = try await fetchExact(for: song)
 
-            if hasSyncedLyrics(result) || result.instrumental {
+            if result.supportsWordSync || result.instrumental {
                 return result
             }
 
             exactMatch = result
 
         } catch LyricsError.notFound {
+
             print("Exact lookup failed. Trying search...")
         }
 
         try Task.checkCancellation()
 
-        // Stage 2: Search-based fallback
+        // Stage 2: Search for alternative matches
+
         do {
-            let candidates = try await search(for: song)
+
+            var candidates = try await search(for: song)
+
+            if let exactMatch {
+                candidates.append(exactMatch)
+            }
 
             if let bestMatch = selectBestMatch(
                 from: candidates,
                 for: song
             ) {
+
                 print("Selected LRCLIB ID:", bestMatch.id)
                 print("Album:", bestMatch.albumName)
                 print("Duration:", bestMatch.duration)
+                print("Word sync:", bestMatch.supportsWordSync)
+
                 print(
                     "Duration difference:",
                     abs(bestMatch.duration - song.duration)
@@ -85,6 +114,7 @@ struct LyricsProvider {
             }
 
         } catch {
+
             try Task.checkCancellation()
 
             if let exactMatch {
@@ -94,7 +124,8 @@ struct LyricsProvider {
             throw error
         }
 
-        // Stage 3: Return unsynchronised exact match
+        // Stage 3: Return original match if available
+
         if let exactMatch {
             return exactMatch
         }
@@ -102,7 +133,7 @@ struct LyricsProvider {
         throw LyricsError.notFound
     }
 
-    // MARK: - Exact lookup
+    // MARK: - Exact Lookup
 
     private func fetchExact(
         for song: PlaybackInfo
@@ -111,18 +142,22 @@ struct LyricsProvider {
         let data = try await request(
             endpoint: "/get",
             parameters: [
+
                 URLQueryItem(
                     name: "track_name",
                     value: song.title
                 ),
+
                 URLQueryItem(
                     name: "artist_name",
                     value: song.artist
                 ),
+
                 URLQueryItem(
                     name: "album_name",
                     value: song.album
                 ),
+
                 URLQueryItem(
                     name: "duration",
                     value: String(song.duration)
@@ -136,7 +171,7 @@ struct LyricsProvider {
         )
     }
 
-    // MARK: - Fallback search
+    // MARK: - Fallback Search
 
     private func search(
         for song: PlaybackInfo
@@ -145,10 +180,12 @@ struct LyricsProvider {
         let data = try await request(
             endpoint: "/search",
             parameters: [
+
                 URLQueryItem(
                     name: "track_name",
                     value: song.title
                 ),
+
                 URLQueryItem(
                     name: "artist_name",
                     value: song.artist
@@ -162,7 +199,7 @@ struct LyricsProvider {
         )
     }
 
-    // MARK: - Candidate selection
+    // MARK: - Candidate Selection
 
     private func selectBestMatch(
         from candidates: [LyricsResponse],
@@ -183,20 +220,25 @@ struct LyricsProvider {
                 candidate.duration - song.duration
             )
 
+            let lyricsAvailable =
+                candidate.supportsWordSync ||
+                hasSyncedLyrics(candidate) ||
+                candidate.instrumental ||
+                !(candidate.plainLyrics ?? "").isEmpty
+
             return titleMatches
                 && artistMatches
                 && durationDifference <= 10
-                && (
-                    hasSyncedLyrics(candidate)
-                    || candidate.instrumental
-                    || !(candidate.plainLyrics ?? "").isEmpty
-                )
+                && lyricsAvailable
         }
 
         return validCandidates.max {
-            score($0, for: song) < score($1, for: song)
+            score($0, for: song) <
+            score($1, for: song)
         }
     }
+
+    // MARK: - Candidate Scoring
 
     private func score(
         _ candidate: LyricsResponse,
@@ -205,14 +247,30 @@ struct LyricsProvider {
 
         var score: Double = 0
 
-        if hasSyncedLyrics(candidate) {
+        // Synchronisation quality
+
+        if hasSyncedLyrics(candidate)
+            || candidate.supportsWordSync {
+
             score += 100
         }
 
+        // Additional preference for word sync
+
+        if candidate.supportsWordSync {
+
+            score += 25
+        }
+
+        // Album accuracy
+
         if normalise(candidate.albumName)
             == normalise(song.album) {
+
             score += 30
         }
+
+        // Duration accuracy
 
         let durationDifference = abs(
             candidate.duration - song.duration
@@ -222,6 +280,8 @@ struct LyricsProvider {
 
         return score
     }
+
+    // MARK: - Helpers
 
     private func hasSyncedLyrics(
         _ candidate: LyricsResponse

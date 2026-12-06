@@ -10,6 +10,15 @@
       "Base",
     ],
   },
+  "packages": [
+    {
+      "kind": "remote",
+      "repository": "https://github.com/jpsim/Yams.git",
+      "version": {
+        "up-to-next-major-version": "6.3.0",
+      },
+    },
+  ],
   "files": [
     {
       "kind": "folder",
@@ -43,6 +52,13 @@
         "compile-sources",
         "frameworks",
         "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": "Yams",
+          "product-name": "Yams",
+          "build-phase": { "build-phase": "frameworks" },
+        },
       ],
       "build-settings": {
         "AUTOMATION_APPLE_EVENTS": "YES",

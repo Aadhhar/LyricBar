@@ -76,6 +76,24 @@ struct ContentView: View {
             ProgressView("Fetching lyrics...")
 
         } else if !lyrics.lines.isEmpty {
+            let wordSyncAvailable = lyrics.lines.contains {
+                $0.hasWordSync
+            }
+
+            HStack(spacing: 6) {
+
+                Image(systemName: wordSyncAvailable
+                      ? "waveform"
+                      : "text.alignleft")
+
+                Text(wordSyncAvailable
+                     ? "Word synchronised"
+                     : "Line synchronised")
+            }
+            .font(.caption)
+            .foregroundStyle(
+                wordSyncAvailable ? Color.green : Color.secondary
+            )
             
             HStack(spacing: 12) {
 
