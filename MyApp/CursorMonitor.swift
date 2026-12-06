@@ -10,43 +10,57 @@ final class CursorMonitor {
     var onVisibilityChanged: ((Bool) -> Void)?
 
     func start() {
+
         timer?.invalidate()
 
         checkCursor()
 
-        timer = Timer.scheduledTimer(
-            withTimeInterval: 1.0 / 60.0,
+        let refreshTimer = Timer(
+            timeInterval: 1.0 / 60.0,
             repeats: true
         ) { [weak self] _ in
+
             MainActor.assumeIsolated {
                 self?.checkCursor()
             }
         }
+
+        RunLoop.main.add(
+            refreshTimer,
+            forMode: .common
+        )
+
+        timer = refreshTimer
     }
 
     func stop() {
+
         timer?.invalidate()
         timer = nil
     }
 
     private func checkCursor() {
-        guard let screen = NSScreen.main else { return }
+
+        guard let screen = NSScreen.main else {
+            return
+        }
 
         let mouse = NSEvent.mouseLocation
+
         let height = screen.safeAreaInsets.top
 
-        let topBar = NSRect(
-            x: screen.frame.minX,
-            y: screen.frame.maxY - height,
-            width: screen.frame.width,
-            height: height
-        )
+        let isInside =
+            mouse.x >= screen.frame.minX &&
+            mouse.x <= screen.frame.maxX &&
+            mouse.y >= screen.frame.maxY - height &&
+            mouse.y <= screen.frame.maxY + 1
 
-        let isInside = topBar.contains(mouse)
-
-        guard isInside != wasInside else { return }
+        guard isInside != wasInside else {
+            return
+        }
 
         wasInside = isInside
+
         onVisibilityChanged?(!isInside)
     }
 }

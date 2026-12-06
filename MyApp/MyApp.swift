@@ -11,9 +11,9 @@ struct MyApp: App {
 
     var body: some Scene {
 
-        WindowGroup {
+        Window("LyricBar", id: "debugger") {
 
-            ContentView()
+            DebuggerWindowView()
                 .environmentObject(
                     appDelegate.playbackManager
                 )
@@ -24,6 +24,59 @@ struct MyApp: App {
     }
 }
 
+// MARK: - Debugger Window
+
+struct DebuggerWindowView: View {
+
+    @Environment(\.openWindow)
+    private var openWindow
+
+    var body: some View {
+
+        ContentView()
+
+            .background {
+                WindowIdentifierView()
+            }
+
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: .showLyricBarDebugger
+                )
+            ) { _ in
+
+                openWindow(id: "debugger")
+            }
+    }
+}
+
+// MARK: - Window Identification
+
+struct WindowIdentifierView: NSViewRepresentable {
+
+    func makeNSView(context: Context) -> NSView {
+
+        let view = NSView()
+
+        DispatchQueue.main.async {
+
+            view.window?.identifier =
+                NSUserInterfaceItemIdentifier(
+                    "LyricBarDebugger"
+                )
+        }
+
+        return view
+    }
+
+    func updateNSView(
+        _ nsView: NSView,
+        context: Context
+    ) {}
+}
+
+// MARK: - Application Delegate
+
 @MainActor
 final class AppDelegate:
     NSObject, NSApplicationDelegate {
@@ -32,6 +85,8 @@ final class AppDelegate:
     let lyricsManager = LyricsManager()
 
     private var overlayManager: OverlayManager?
+    private var statusBarController: StatusBarController?
+
     private var subscriptions = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(
@@ -40,18 +95,27 @@ final class AppDelegate:
 
         NSApp.setActivationPolicy(.accessory)
 
-        overlayManager = OverlayManager(
+        let overlay = OverlayManager(
             playbackManager: playbackManager,
             lyricsManager: lyricsManager
         )
 
+        overlayManager = overlay
+
         playbackManager.$playback
             .sink { [weak self] song in
+
                 self?.lyricsManager.update(for: song)
             }
             .store(in: &subscriptions)
 
-        overlayManager?.showOverlays()
+        overlay.showOverlays()
+
+        statusBarController = StatusBarController(
+            playbackManager: playbackManager,
+            lyricsManager: lyricsManager,
+            overlayManager: overlay
+        )
 
         playbackManager.start()
     }
@@ -59,12 +123,14 @@ final class AppDelegate:
     func applicationWillTerminate(
         _ notification: Notification
     ) {
+
         playbackManager.stop()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(
         _ sender: NSApplication
     ) -> Bool {
+
         false
     }
 }
