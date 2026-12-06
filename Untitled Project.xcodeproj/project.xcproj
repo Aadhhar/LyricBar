@@ -38,7 +38,7 @@
       "kind": "group",
       "name": "Products",
       "children": [
-        { "path": "<PRODUCTS>/MyApp.app", "id": "000000000000000000000120", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/LyricBar.app", "id": "000000000000000000000120", "type": "wrapper.application", "index": false },
       ],
     },
   ],
@@ -46,7 +46,7 @@
     {
       "name": "MyApp",
       "id": "000000000000000100000000",
-      "product": "Products/MyApp.app",
+      "product": "Products/LyricBar.app",
       "product-type": "application",
       "build-phases": [
         "compile-sources",
@@ -61,6 +61,8 @@
         },
       ],
       "build-settings": {
+        "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",
+        "ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS": "NO",
         "AUTOMATION_APPLE_EVENTS": "YES",
         "CODE_SIGN_STYLE": "Automatic",
         "CURRENT_PROJECT_VERSION": "1",
@@ -71,7 +73,7 @@
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_FILE": "MyApp/Info.plist",
         "INFOPLIST_KEY_CFBundleDisplayName": "LyricBar",
-        "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.utilities",
+        "INFOPLIST_KEY_LSApplicationCategoryType": "public.app-category.music",
         "INFOPLIST_KEY_NSAppleEventsUsageDescription": "LyricBar reads Spotify playback information to synchronise lyrics.",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]": "YES",
@@ -86,9 +88,9 @@
         "LD_RUNPATH_SEARCH_PATHS": "@executable_path/Frameworks",
         "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "@executable_path/../Frameworks",
         "MACOSX_DEPLOYMENT_TARGET": "14.6",
-        "MARKETING_VERSION": "0.1.0",
+        "MARKETING_VERSION": "1.0.0",
         "PRODUCT_BUNDLE_IDENTIFIER": "com.aadhhar.lyricbar",
-        "PRODUCT_NAME": "$(TARGET_NAME)",
+        "PRODUCT_NAME": "LyricBar",
         "REGISTER_APP_GROUPS": "YES",
         "SDKROOT": "auto",
         "STRING_CATALOG_GENERATE_SYMBOLS": "YES",
