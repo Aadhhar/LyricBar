@@ -18,6 +18,7 @@ final class OverlayManager {
 
     private var cursorAllowsVisibility = true
     private var overlaysVisible = false
+    private var isEnabled = true
 
     init(
         playbackManager: PlaybackManager,
@@ -27,6 +28,14 @@ final class OverlayManager {
         self.lyricsManager = lyricsManager
     }
 
+    
+    func setEnabled(_ enabled: Bool) {
+
+        isEnabled = enabled
+
+        updateVisibility()
+    }
+    
     func showOverlays() {
 
         guard let screen = NSScreen.main,
@@ -134,6 +143,7 @@ final class OverlayManager {
             !lyricsManager.lines.isEmpty
 
         let shouldShow =
+            isEnabled &&
             cursorAllowsVisibility &&
             hasPlayback &&
             hasLyrics
