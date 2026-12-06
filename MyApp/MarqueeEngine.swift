@@ -4,18 +4,27 @@ import AppKit
 @MainActor
 final class MarqueeEngine {
 
+    // MARK: - Layout Models
+
+    struct WordSegment {
+        let word: LyricsWord
+        let x: CGFloat
+        let width: CGFloat
+        let reservedWidth: CGFloat
+    }
+
     struct Segment {
         let line: LyricsLine
         let x: CGFloat
         let width: CGFloat
+        let words: [WordSegment]
 
         var center: CGFloat {
             x + width / 2
         }
     }
 
-    private(set) var segments: [Segment] = []
-    private var previousLines: [LyricsLine] = []
+    // MARK: - Appearance
 
     let font = NSFont.systemFont(
         ofSize: 16,
@@ -23,6 +32,15 @@ final class MarqueeEngine {
     )
 
     let spacing: CGFloat = 65
+    let wordSpacing: CGFloat = 4
+    let wordScale: CGFloat = 1.2
+
+    // MARK: - State
+
+    private(set) var segments: [Segment] = []
+    private var previousLines: [LyricsLine] = []
+
+    // MARK: - Layout
 
     func update(lines: [LyricsLine]) {
 
@@ -37,25 +55,73 @@ final class MarqueeEngine {
 
         for line in lines {
 
-            let text = line.text.isEmpty
-                ? "♪"
-                : line.text
+            var wordSegments: [WordSegment] = []
+            var lineWidth: CGFloat = 0
 
-            let width = (text as NSString).size(
-                withAttributes: [.font: font]
-            ).width
+            if let words = line.words,
+               !words.isEmpty {
+
+                var wordX: CGFloat = 0
+
+                for word in words {
+
+                    let text = word.text
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines
+                        )
+
+                    let width = measure(text)
+
+                    let reservedWidth =
+                        width * wordScale
+
+                    wordSegments.append(
+                        WordSegment(
+                            word: word,
+                            x: wordX,
+                            width: width,
+                            reservedWidth: reservedWidth
+                        )
+                    )
+
+                    wordX += reservedWidth + wordSpacing
+                }
+
+                lineWidth = max(
+                    0,
+                    wordX - wordSpacing
+                )
+
+            } else {
+
+                let text = line.text.isEmpty
+                    ? "♪"
+                    : line.text
+
+                lineWidth = measure(text)
+            }
 
             segments.append(
                 Segment(
                     line: line,
                     x: x,
-                    width: width
+                    width: lineWidth,
+                    words: wordSegments
                 )
             )
 
-            x += width + spacing
+            x += lineWidth + spacing
         }
     }
+
+    private func measure(_ text: String) -> CGFloat {
+
+        (text as NSString).size(
+            withAttributes: [.font: font]
+        ).width
+    }
+
+    // MARK: - Playback
 
     func activeIndex(
         at position: TimeInterval
@@ -74,7 +140,9 @@ final class MarqueeEngine {
             return 0
         }
 
-        guard let index = activeIndex(at: position) else {
+        guard let index = activeIndex(
+            at: position
+        ) else {
             return first.center
         }
 
